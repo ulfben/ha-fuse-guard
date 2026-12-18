@@ -109,6 +109,13 @@ def _record_from_store(row: dict[str, Any]) -> ShedRecord:
         off_since=row.get("off_since"),
         retry=bool(row.get("retry", False)),
         restore_value=row.get("restore_value"),
+        owed=bool(row.get("owed", False)),
+        blocked=bool(row.get("blocked", False)),
+        min_off_s=row.get("min_off_s"),
+        max_off_s=row.get("max_off_s"),
+        protect_s=row.get("protect_s"),
+        min_on_s=row.get("min_on_s"),
+        keep_off=row.get("keep_off"),
         method=row.get("method"),
         restore_entity=row.get("restore_entity"),
         name=row.get("name"),
@@ -203,7 +210,6 @@ class Shedding:
         self.decision: ShedDecision | None = None
         self._on_action = on_action
         self._persist = persist
-        self._startup_restore = False
         self._phase_keys = phase_keys
         o = options
         self.settings = ShedSettings(
@@ -252,8 +258,20 @@ class Shedding:
         # Shadow records are pretend: nothing to restore. Its history stays.
         shadow = state_from_store(stored.get("shed_shadow_state"))
         self.shadow_state = replace(shadow, shed={}, last_action_ts=None)
-        # HA was down for an unknown time: everything still off comes back.
-        self._startup_restore = any(r.stage in OFF_STAGES for r in self.state.shed.values())
+        # HA was down for an unknown time: everything still off is owed a
+        # restore, whatever its room or keep-off setting, until it runs again
+        # or is released. A restore that was already sent stays a restore in
+        # flight: if it has had its retry time, this evaluation sends it again.
+        shed = {}
+        for key, record in self.state.shed.items():
+            if record.stage is Stage.RESTORING:
+                record = replace(record, owed=True, retry=True)
+            elif record.stage in OFF_STAGES:
+                record = replace(record, owed=True)
+            else:
+                record = replace(record, owed=False)
+            shed[key] = record
+        self.state = replace(self.state, shed=shed)
 
     def stored(self) -> dict[str, Any]:
         return {
@@ -381,13 +399,9 @@ class Shedding:
             )
 
         if self.mode == MODE_ACTIVE:
-            if self._startup_restore and not any(
-                r.stage in OFF_STAGES for r in self.state.shed.values()
-            ):
-                self._startup_restore = False
             decision = decide_shed(
                 self._settings_for(self.state),
-                inputs(self.state, restore_all=self._startup_restore, restore_reason="restart"),
+                inputs(self.state),
                 self.state,
             )
             await self._apply(decision, real=True)

@@ -7,6 +7,8 @@ from datetime import timedelta
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
@@ -16,6 +18,7 @@ from test_guard import COMMAND, EMS_MODE, OPTIONS, SETPOINT, no_burst_wait, set_
 
 from custom_components.fuse_guard.const import (
     CONF_CONTROL_ENTITY,
+    CONF_KEEP_OFF,
     CONF_KIND,
     CONF_LOAD_ID,
     CONF_LOAD_PHASES,
@@ -34,6 +37,7 @@ from custom_components.fuse_guard.const import (
     METHOD_CLIMATE,
     METHOD_SWITCH,
 )
+from custom_components.fuse_guard.guard import STORAGE_VERSION
 from custom_components.fuse_guard.logbook import async_describe_events
 
 WASHER = {
@@ -69,6 +73,10 @@ LN35 = {
     **DEFAULT_SHED_LOAD,
 }
 SHED_OPTIONS = {**OPTIONS, CONF_LOADS: [*OPTIONS[CONF_LOADS], WASHER, DISHWASHER, LN35]}
+
+
+async def seed(hass: HomeAssistant, entry: MockConfigEntry, data: dict) -> None:
+    await Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}").async_save(data)
 
 
 def set_loads(
@@ -519,3 +527,74 @@ async def test_an_overload_is_timed_afresh_after_a_mode_change(
     assert calls["button.press"] == []
     await advance(hass, freezer, 20, l3=20)
     assert calls["button.press"][0].data == {"entity_id": "button.washer_pause"}
+
+
+async def test_an_unavailable_load_at_startup_does_not_stop_all_shedding(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """An owed restore that can't be read is skipped, not a global stop."""
+    entry, calls, _ = setup
+    set_loads(hass, washer=60)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert [c.data for c in calls["switch.turn_off"]] == [{"entity_id": "switch.dishwasher"}]
+    hass.states.async_set("switch.dishwasher", "off")
+    await advance(hass, freezer, 10, l3=20)
+    # HA restarts while the plug is offline: the owed record cannot be read.
+    hass.states.async_set("switch.dishwasher", "unavailable")
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    # The washer is running and L3 is over: it must still be paused.
+    set_loads(hass, washer=1900, dishwasher=0, dishwasher_switch="unavailable")
+    await advance(hass, freezer, 5 * 60, l3=20)
+    assert calls["button.press"][-1].data == {"entity_id": "button.washer_pause"}
+
+
+async def test_a_load_restoring_at_startup_is_owed_a_restore(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """A record that was waiting for a restore when HA restarted is still owed
+    one, even when its maximum off time has passed and it is set to stay off."""
+    entry, calls, _ = setup
+    # Stop it first, so setting up again reads the record we seed, not the
+    # one the guard saves on its way out.
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    now = dt_util.utcnow().timestamp()
+    record = {
+        "since": now - 40 * 60,
+        "expected_w": 1900,
+        "stage": "restoring",
+        "stage_ts": now - 40 * 60,
+        "off_since": now - 40 * 60,
+        "method": METHOD_SWITCH,
+        "restore_entity": "switch.dishwasher",
+        "control_entity": "switch.dishwasher",
+        "name": "Dishwasher",
+        "phases": ["l3"],
+    }
+    loads = [
+        {**load, CONF_KEEP_OFF: True} if load.get(CONF_LOAD_ID) == "dishwasher" else load
+        for load in SHED_OPTIONS[CONF_LOADS]
+    ]
+    hass.config_entries.async_update_entry(entry, options={**SHED_OPTIONS, CONF_LOADS: loads})
+    await seed(
+        hass,
+        entry,
+        {
+            "mode": "active",
+            "shed_mode": "active",
+            "shed_state": {
+                "shed": {"dishwasher": record},
+                "history": {"dishwasher": [now - 40 * 60]},
+                "protected_until": {},
+                "last_action_ts": None,
+            },
+            "shed_shadow_state": {},
+        },
+    )
+    hass.states.async_set("switch.dishwasher", "off")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await advance(hass, freezer, 20, l3=3)
+    assert calls["switch.turn_on"][-1].data == {"entity_id": "switch.dishwasher"}

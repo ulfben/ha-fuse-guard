@@ -123,6 +123,20 @@ class ShedRecord:
     off_since: float | None = None  # when the load reported off: off times count from here
     retry: bool = False  # a restore that didn't take: the next one is a retry
     restore_value: str | None = None  # e.g. the HVAC mode to go back to
+    # Every load still off when HA starts is owed a restore until it runs
+    # again or is released. Unlike a normal restore this ignores the room and
+    # the keep-off setting, and survives the retry time.
+    owed: bool = False
+    # A restore that cannot be done without a person (e.g. a climate load with
+    # no saved mode): keep it off, warn once, and stop retrying.
+    blocked: bool = False
+    # The timing it was shed under, so editing or removing the load meanwhile
+    # doesn't shorten the window for a late pause or a restore.
+    min_off_s: float | None = None
+    max_off_s: float | None = None
+    protect_s: float | None = None
+    min_on_s: float | None = None
+    keep_off: bool | None = None
     # How to restore and watch the load the guard shed, whatever the config
     # says now (filled in by the runtime).
     method: str | None = None
@@ -183,7 +197,6 @@ class ShedDecision:
     action: ShedAction | None
     state: ShedState
     status: dict[str, tuple[LoadStatus, str]]
-    reserved_a: dict[str, float]  # per phase, room kept free for shed loads
     nothing_to_shed: bool  # a sustained overload with nothing eligible
 
 
@@ -247,8 +260,7 @@ def _finish(
     nothing: bool,
 ) -> ShedDecision:
     status = {load.key: _eligibility(load, i.loads.get(load.key), state, i.now) for load in s.loads}
-    reserved = {} if i.simulate else reserved_amps(s, state)
-    return ShedDecision(action, state, status, reserved, nothing)
+    return ShedDecision(action, state, status, nothing)
 
 
 def _newest(sample: PhaseSample | None) -> tuple[float | None, float | None]:
@@ -433,41 +445,61 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
     def again(record: ShedRecord) -> str:
         return " (again: the last restore didn't take)" if record.retry else ""
 
-    # 2. Restore.
+    # 2. Restore. Every path picks from the same list of loads that can come
+    #    back now, so the unconditional ones (removed, owed, restore-all) and
+    #    the room-based one cannot drift apart.
     def off_and_reachable(key: str, record: ShedRecord) -> bool:
         snap = i.loads.get(key)
         return (
             key in by_key
             and record.stage is Stage.OFF
+            and not record.blocked
             and snap is not None
             and snap.running is not None
         )
 
+    def restorable() -> list[tuple[str, ShedRecord]]:
+        return [
+            (key, record)
+            for key, record in sorted(state.shed.items(), key=lambda kr: kr[1].since)
+            if off_and_reachable(key, record)
+        ]
+
+    def pick(*, removed: bool = False, owed: bool = False) -> tuple[str, ShedRecord] | None:
+        return next(
+            (
+                (key, record)
+                for key, record in restorable()
+                if (not removed or by_key[key].removed)
+                and (not owed or record.owed or i.restore_all)
+            ),
+            None,
+        )
+
     if action is None:
-        # A load removed from shedding comes back now, whatever the room.
-        for key, record in sorted(state.shed.items(), key=lambda kr: kr[1].since):
-            if off_and_reachable(key, record) and by_key[key].removed:
-                restoring(key, record)
-                act(
-                    restore_kind(record, ActionKind.RESTORE),
-                    key,
-                    f"restore {by_key[key].name}: removed from load shedding{again(record)}",
-                )
-                break
-    if action is not None:
-        pass
-    elif i.restore_all:
-        for key, record in sorted(state.shed.items(), key=lambda kr: kr[1].since):
-            if not off_and_reachable(key, record):
-                continue
+        # A load removed from shedding, and any load still off from before a
+        # restart, comes back now whatever the room (and an owed one whatever
+        # its keep-off setting). An unreadable one is skipped here and does not
+        # hold up shedding elsewhere.
+        reason: str | None = None
+        hit = pick(removed=True)
+        if hit is not None:
+            reason = f"restore {by_key[hit[0]].name}: removed from load shedding"
+        else:
+            hit = pick(owed=True)
+            if hit is not None:
+                tail = i.restore_reason if i.restore_all else "restart"
+                reason = f"restore {by_key[hit[0]].name}: {tail}"
+        if hit is not None and reason is not None:
+            key, record = hit
             restoring(key, record)
             act(
                 restore_kind(record, ActionKind.RESTORE),
                 key,
-                f"restore {by_key[key].name}: {i.restore_reason}{again(record)}",
+                f"{reason}{again(record)}",
             )
-            break
-    else:
+
+    if action is None and not i.restore_all:
         # Rooms count what is already on its way back.
         pending: dict[str, float] = {}
         for key, record in state.shed.items():
@@ -477,14 +509,7 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
             ):
                 for phase in load.phases:
                     pending[phase] = pending.get(phase, 0.0) + s.amps(load, record.expected_w)
-        candidates = [
-            (k, r)
-            for k, r in sorted(state.shed.items(), key=lambda kr: kr[1].since)
-            if k in by_key
-            and r.stage is Stage.OFF
-            and (snap := i.loads.get(k)) is not None
-            and snap.running is not None
-        ]
+        candidates = restorable()
         # Track the room of every load that is off, each on its own phases.
         for key, record in candidates:
             load = by_key[key]
@@ -499,7 +524,7 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
             room_since = (record.room_since or newest) if has_room else None
             if room_since != record.room_since:
                 state = _set_record(state, key, replace(record, room_since=room_since))
-        candidates = [(k, state.shed[k]) for k, _ in candidates]
+        candidates = restorable()
         # Past the maximum off time first, each load on its own clock.
         for key, record in candidates:
             load = by_key[key]
