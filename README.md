@@ -193,7 +193,7 @@ Every write shows in the logbook ("set number.… to 5000 W: THROTTLE; …") and
 fires a `fuse_guard_action` event you can use in automations. In Shadow mode
 the logbook says "would set" instead.
 
-<img alt="The Fuse Guard device page: sensors, mode and recent activity" src="https://raw.githubusercontent.com/ulfben/ha-fuse-guard/main/docs/images/integration-page.png" width="809">
+<img alt="The Fuse Guard device page: sensors with each load's shedding status, recent activity, and the mode, shedding switches and shedding mode" src="https://raw.githubusercontent.com/ulfben/ha-fuse-guard/main/docs/images/shedding-device-page.png" width="700">
 
 ## Dashboard card
 
@@ -208,6 +208,8 @@ Off / Shadow / Active switch (it asks before going Active), each load in its
 shedding order with what it is doing and why ("Would be off" in Shadow), and
 the sheds over the last 24 hours. Without loads to shed, the section isn't
 shown.
+
+<img alt="The card with its Load shedding section in Shadow: Laundry, LN35 and Dishwasher, all idle, and no sheds in the last 24 hours" src="https://raw.githubusercontent.com/ulfben/ha-fuse-guard/main/docs/images/card-with-shedding.png" width="400">
 
 Two optional sections:
 
@@ -297,6 +299,8 @@ There are three ways to take a load off:
   after a power cut, and with fewer, longer cuts by default, since a power cut
   is harder on an appliance than a pause.
 
+<img alt="The Load shedding menu: add, change or remove loads, with the loads listed in order" src="https://raw.githubusercontent.com/ulfben/ha-fuse-guard/main/docs/images/shedding-menu.png" width="400">
+
 Each load needs its phase. If you use
 [Phase Finder](https://github.com/ulfben/phase-finder), leave **Phase** empty:
 the guard takes it from Phase Finder's answer for the load's power sensor,
@@ -305,6 +309,8 @@ is counted on all three. The guard asks you to pick when Phase Finder has no
 answer yet, isn't sure, or finds the load on two phases. The phase is saved
 when you save the load, so if you later move the appliance, edit the load
 again.
+
+<img alt="A washing machine's load form: phase L3 from Phase Finder, the pause and resume buttons, the operation state sensor with its run and pause states, the plug's power sensor, and its place in the order" src="https://raw.githubusercontent.com/ulfben/ha-fuse-guard/main/docs/images/shedding-load-form.png" width="400">
 
 How it decides:
 
