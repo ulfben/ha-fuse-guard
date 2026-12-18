@@ -39,6 +39,9 @@ from custom_components.fuse_guard.const import (
 )
 from custom_components.fuse_guard.guard import STORAGE_VERSION
 from custom_components.fuse_guard.logbook import async_describe_events
+from custom_components.fuse_guard.shed_runtime import Shedding
+from custom_components.fuse_guard.shedder import ShedRecord, ShedState, Stage
+from custom_components.fuse_guard.sources import PhaseSample
 
 WASHER = {
     CONF_KIND: KIND_SWITCHED,
@@ -598,3 +601,49 @@ async def test_a_load_restoring_at_startup_is_owed_a_restore(
     await hass.async_block_till_done()
     await advance(hass, freezer, 20, l3=3)
     assert calls["switch.turn_on"][-1].data == {"entity_id": "switch.dishwasher"}
+
+
+async def test_an_edited_load_keeps_the_phase_it_was_shed_on(hass: HomeAssistant, setup) -> None:
+    """Moving a shed load's config to another phase must not move its restore."""
+    entry, calls, _ = setup
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    loads = [
+        {**load, CONF_LOAD_PHASES: "l2"} if load.get(CONF_LOAD_ID) == "dishwasher" else load
+        for load in SHED_OPTIONS[CONF_LOADS]
+    ]
+    shedding = Shedding(
+        hass,
+        {**SHED_OPTIONS, CONF_LOADS: loads},
+        ("l1", "l2", "l3"),
+        lambda action, mode: None,
+        lambda: hass.async_create_task(hass.async_block_till_done()),
+    )
+    now = dt_util.utcnow().timestamp()
+    shedding.state = ShedState(
+        shed={
+            "dishwasher": ShedRecord(
+                since=now - 20 * 60,
+                expected_w=1900,
+                stage=Stage.OFF,
+                off_since=now - 20 * 60,
+                method=METHOD_SWITCH,
+                restore_entity="switch.dishwasher",
+                control_entity="switch.dishwasher",
+                name="Dishwasher",
+                phases=("l3",),
+            )
+        }
+    )
+    shedding.mode = "active"
+    hass.states.async_set("switch.dishwasher", "off")
+    phases = {
+        "l1": PhaseSample(3, "meter", now, 1, None),
+        "l2": PhaseSample(5, "meter", now, 1, None),
+        "l3": PhaseSample(24, "meter", now, 1, None),
+    }
+    await shedding.evaluate(now, phases, False)
+    # L2 is empty, but the dishwasher is really on L3, which is full.
+    assert calls["switch.turn_on"] == []
+    assert "dishwasher" in shedding.state.shed
+    assert shedding.reserved_a() == {"l3": 1900 / 230 + 0.5}

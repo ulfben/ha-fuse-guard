@@ -346,7 +346,28 @@ class Shedding:
         )
 
     def _settings_for(self, state: ShedState) -> ShedSettings:
-        """The configured loads, plus each removed one the guard still owns."""
+        """The configured loads, plus each removed one the guard still owns.
+
+        While the guard owns a load, its record decides the phases, name and
+        timing: editing or removing the load must not move a restore to a
+        different phase, or shorten the window for a late pause."""
+
+        def owned(load: ShedLoadSettings) -> ShedLoadSettings:
+            record = state.shed.get(load.key)
+            if record is None or record.stage is Stage.RESTORED:
+                return load
+            return replace(
+                load,
+                name=record.name or load.name,
+                phases=record.phases or load.phases,
+                min_off_s=(record.min_off_s if record.min_off_s is not None else load.min_off_s),
+                max_off_s=(record.max_off_s if record.max_off_s is not None else load.max_off_s),
+                protect_s=(record.protect_s if record.protect_s is not None else load.protect_s),
+                min_on_s=record.min_on_s if record.min_on_s is not None else load.min_on_s,
+                keep_off=(record.keep_off if record.keep_off is not None else load.keep_off),
+            )
+
+        configured = [owned(load) for load in self.settings.loads]
         removed = [
             ShedLoadSettings(
                 key=key,
@@ -366,8 +387,8 @@ class Shedding:
             if key not in self.by_key
         ]
         if not removed:
-            return self.settings
-        return replace(self.settings, loads=(*self.settings.loads, *removed))
+            return replace(self.settings, loads=tuple(configured))
+        return replace(self.settings, loads=(*configured, *removed))
 
     def reserved_a(self) -> dict[str, float]:
         """Room the throttle must leave for loads we really shed, in any mode."""
