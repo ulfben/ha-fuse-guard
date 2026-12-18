@@ -97,6 +97,7 @@ def _record_from_store(row: dict[str, Any]) -> ShedRecord:
     stage = row.get("stage")
     if stage is None:  # stored before stages: "confirmed" meant off
         stage = Stage.OFF if row.get("confirmed", True) else Stage.SHEDDING
+    phases = row.get("phases")
     return ShedRecord(
         since=float(row["since"]),
         expected_w=float(row["expected_w"]),
@@ -105,11 +106,42 @@ def _record_from_store(row: dict[str, Any]) -> ShedRecord:
         failed=bool(row.get("failed", False)),
         forced=bool(row.get("forced", False)),
         overdue=bool(row.get("overdue", False)),
+        off_since=row.get("off_since"),
+        retry=bool(row.get("retry", False)),
         restore_value=row.get("restore_value"),
         method=row.get("method"),
         restore_entity=row.get("restore_entity"),
         name=row.get("name"),
+        control_entity=row.get("control_entity"),
+        run_entity=row.get("run_entity"),
+        run_state=row.get("run_state"),
+        paused_state=row.get("paused_state"),
+        power_entity=row.get("power_entity"),
+        phases=tuple(phases) if phases else None,
     )
+
+
+def _watch_from_record(record: ShedRecord) -> dict[str, Any] | None:
+    """The entities of the load as it was shed, in the config's shape.
+
+    None if the record is too old to say how to watch it."""
+    method = record.method
+    control = record.control_entity
+    if control is None and method in (METHOD_SWITCH, METHOD_CLIMATE):
+        control = record.restore_entity  # the same entity for these methods
+    if method is None or control is None:
+        return None
+    if method == METHOD_BUTTONS and record.run_entity is None:
+        return None
+    return {
+        CONF_METHOD: method,
+        CONF_CONTROL_ENTITY: control,
+        CONF_RESUME_ENTITY: record.restore_entity,
+        CONF_RUN_ENTITY: record.run_entity,
+        CONF_RUN_STATE: record.run_state or DEFAULT_RUN_STATE,
+        CONF_PAUSED_STATE: record.paused_state or DEFAULT_PAUSED_STATE,
+        CONF_POWER_ENTITY: record.power_entity,
+    }
 
 
 def state_from_store(stored: dict[str, Any] | None) -> ShedState:
@@ -131,7 +163,12 @@ def state_from_store(stored: dict[str, Any] | None) -> ShedState:
 def state_to_store(state: ShedState) -> dict[str, Any]:
     return {
         "shed": {
-            k: {**asdict(r), "stage": r.stage.value, "room_since": None}
+            k: {
+                **asdict(r),
+                "stage": r.stage.value,
+                "room_since": None,
+                "phases": list(r.phases) if r.phases else None,
+            }
             for k, r in state.shed.items()
         },
         "history": {k: list(v) for k, v in state.history.items() if v},
@@ -167,6 +204,7 @@ class Shedding:
         self._on_action = on_action
         self._persist = persist
         self._startup_restore = False
+        self._phase_keys = phase_keys
         o = options
         self.settings = ShedSettings(
             threshold_a=o[CONF_FUSE_A] - o[CONF_MARGIN_A],
@@ -229,7 +267,19 @@ class Shedding:
 
     def watched_entities(self) -> list[str]:
         keys = (CONF_CONTROL_ENTITY, CONF_RUN_ENTITY, CONF_POWER_ENTITY, CONF_RESUME_ENTITY)
-        return [load[k] for load in self.loads for k in keys if load.get(k)]
+        watches = [
+            *self.loads,
+            *(w for w in map(_watch_from_record, self.state.shed.values()) if w),
+        ]
+        return list(dict.fromkeys(w[k] for w in watches for k in keys if w.get(k)))
+
+    def _watch(self, key: str, state: ShedState | None = None) -> dict[str, Any] | None:
+        """What to watch for a load: the load the guard shed while it owns
+        it (even if it was edited or removed since), the config otherwise."""
+        record = (self.state if state is None else state).shed.get(key)
+        if record is not None and (watch := _watch_from_record(record)) is not None:
+            return watch
+        return self.by_key.get(key)
 
     def _available(self, entity_id: str | None, button: bool = False) -> bool:
         """A button that was never pressed is "unknown", and still works."""
@@ -238,8 +288,7 @@ class Shedding:
             return False
         return state.state != STATE_UNAVAILABLE if button else state.state not in _GONE_STATES
 
-    def _running(self, load: dict[str, Any]) -> Running | None:
-        owned = load[CONF_LOAD_ID] in self.state.shed
+    def _running(self, load: dict[str, Any], owned: bool) -> Running | None:
         method = load[CONF_METHOD]
         if method == METHOD_BUTTONS:
             run = self.hass.states.get(load[CONF_RUN_ENTITY])
@@ -265,18 +314,46 @@ class Shedding:
             return Running.RUNNING
         return Running.STOPPED if control.state == STATE_OFF else None
 
-    def _snapshot(self, load: dict[str, Any]) -> LoadSnapshot:
-        power_state = self.hass.states.get(load[CONF_POWER_ENTITY])
+    def _snapshot(self, key: str, state: ShedState) -> LoadSnapshot:
+        load = self._watch(key, state)
+        if load is None:
+            return LoadSnapshot(power_w=None, running=None)
+        power_entity = load.get(CONF_POWER_ENTITY)
+        power_state = self.hass.states.get(power_entity) if power_entity else None
         power = None if power_state is None else _number(power_state)
         return LoadSnapshot(
             power_w=power,
-            running=self._running(load),
-            enabled=self.enabled.get(load[CONF_LOAD_ID], True),
+            running=self._running(load, key in state.shed),
+            enabled=self.enabled.get(key, True),
         )
+
+    def _settings_for(self, state: ShedState) -> ShedSettings:
+        """The configured loads, plus each removed one the guard still owns."""
+        removed = [
+            ShedLoadSettings(
+                key=key,
+                name=record.name or key,
+                phases=record.phases or self._phase_keys,
+                min_draw_w=0.0,
+                min_off_s=0.0,
+                max_off_s=0.0,
+                protect_s=0.0,
+                limit_count=0,
+                limit_window_s=0.0,
+                limit_day=0,
+                min_on_s=0.0,
+                removed=True,
+            )
+            for key, record in state.shed.items()
+            if key not in self.by_key
+        ]
+        if not removed:
+            return self.settings
+        return replace(self.settings, loads=(*self.settings.loads, *removed))
 
     def reserved_a(self) -> dict[str, float]:
         """Room the throttle must leave for loads we really shed, in any mode."""
-        return reserved_amps(self.settings, self.state)
+        return reserved_amps(self._settings_for(self.state), self.state)
 
     # Deciding and acting
 
@@ -286,12 +363,21 @@ class Shedding:
         if not self.configured:
             self.decision = None
             return
-        await self._restore_orphans()
-        loads = {load[CONF_LOAD_ID]: self._snapshot(load) for load in self.loads}
+        await self._release_unwatchable()
+        # Shadow records of removed loads are pretend: they just go.
+        self.shadow_state = replace(
+            self.shadow_state,
+            shed={k: r for k, r in self.shadow_state.shed.items() if k in self.by_key},
+        )
 
-        def inputs(**extra: Any) -> ShedInputs:
+        def inputs(state: ShedState, **extra: Any) -> ShedInputs:
+            keys = {*self.by_key, *state.shed}
             return ShedInputs(
-                now=now, phases=phases, loads=loads, throttle_relief=throttle_relief, **extra
+                now=now,
+                phases=phases,
+                loads={key: self._snapshot(key, state) for key in keys},
+                throttle_relief=throttle_relief,
+                **extra,
             )
 
         if self.mode == MODE_ACTIVE:
@@ -300,8 +386,8 @@ class Shedding:
             ):
                 self._startup_restore = False
             decision = decide_shed(
-                self.settings,
-                inputs(restore_all=self._startup_restore, restore_reason="restart"),
+                self._settings_for(self.state),
+                inputs(self.state, restore_all=self._startup_restore, restore_reason="restart"),
                 self.state,
             )
             await self._apply(decision, real=True)
@@ -312,20 +398,24 @@ class Shedding:
             # still ours: bring them back, and see each one running again.
             reason = "shedding switched off" if self.mode == MODE_OFF else "shedding in shadow"
             decision = decide_shed(
-                self.settings, inputs(restore_all=True, restore_reason=reason), self.state
+                self._settings_for(self.state),
+                inputs(self.state, restore_all=True, restore_reason=reason),
+                self.state,
             )
             await self._apply(decision, real=True)
         if self.mode == MODE_SHADOW:
-            decision = decide_shed(self.settings, inputs(simulate=True), self.shadow_state)
+            decision = decide_shed(
+                self.settings, inputs(self.shadow_state, simulate=True), self.shadow_state
+            )
             await self._apply(decision, real=False)
             self.decision = decision
         else:
             self.decision = None
 
-    async def _restore_orphans(self) -> None:
-        """Loads removed from the config while we had them off."""
+    async def _release_unwatchable(self) -> None:
+        """A removed load whose record predates watching: restore once, let go."""
         for key, record in list(self.state.shed.items()):
-            if key in self.by_key:
+            if key in self.by_key or _watch_from_record(record) is not None:
                 continue
             if record.stage in OFF_STAGES and not await self._restore(record):
                 continue  # not reachable now; try again next time
@@ -344,15 +434,38 @@ class Shedding:
                 )
 
     async def restore_all(self) -> None:
-        """Send a restore for everything still off (the guard is stopping).
+        """Restore what the guard still has off (the guard is stopping).
 
-        Records stay, now restoring, so the next start sees each load running
-        again, or tries once more."""
+        Each load is checked first, as in a normal evaluation: one that is
+        running again (someone turned it on, or changed its mode) or whose
+        program ended is let go, not restored. One that can't be read keeps
+        its record for the next start. Restored ones stay, now restoring, so
+        the next start sees each running again, or tries once more."""
         self.shadow_state = replace(self.shadow_state, shed={})
         changed = False
         for key, record in sorted(self.state.shed.items(), key=lambda item: item[1].since):
-            if record.stage not in OFF_STAGES or not await self._restore(record):
+            if record.stage not in OFF_STAGES:
                 continue
+            running = self._snapshot(key, self.state).running
+            if running is None:
+                continue  # can't tell: the next start decides
+            name = record.name or key
+            if running is Running.GONE or (
+                running is Running.RUNNING and record.stage is Stage.OFF
+            ):
+                self.state = replace(
+                    self.state, shed={k: r for k, r in self.state.shed.items() if k != key}
+                )
+                changed = True
+                why = (
+                    "program ended" if running is Running.GONE else "turned back on by someone else"
+                )
+                self._on_action(
+                    ShedAction(ActionKind.RELEASED, key, f"release {name}: {why}"), MODE_ACTIVE
+                )
+                continue
+            if running is Running.RUNNING or not await self._restore(record):
+                continue  # a shed that hasn't taken yet, or not reachable
             now = self._now()
             self.state = replace(
                 self.state,
@@ -363,9 +476,7 @@ class Shedding:
             )
             changed = True
             self._on_action(
-                ShedAction(
-                    ActionKind.RESTORE, key, f"restore {record.name or key}: guard stopping"
-                ),
+                ShedAction(ActionKind.RESTORE, key, f"restore {name}: guard stopping"),
                 MODE_ACTIVE,
             )
         if changed:
@@ -383,19 +494,25 @@ class Shedding:
             self.shadow_state = decision.state
         action = decision.action
         if real and action is not None and action.load is not None:
-            load = self.by_key[action.load]
             if action.kind is ActionKind.SHED:
-                # Write down how to bring it back before it goes off.
+                load = self.by_key[action.load]
+                buttons = load[CONF_METHOD] == METHOD_BUTTONS
+                # Write down how to bring it back, and how to see that it
+                # did, before it goes off.
                 record = replace(
                     self.state.shed[action.load],
                     restore_value=self._restore_value(load),
                     method=load[CONF_METHOD],
-                    restore_entity=load[
-                        CONF_RESUME_ENTITY
-                        if load[CONF_METHOD] == METHOD_BUTTONS
-                        else CONF_CONTROL_ENTITY
-                    ],
+                    restore_entity=load[CONF_RESUME_ENTITY if buttons else CONF_CONTROL_ENTITY],
                     name=load[CONF_NAME],
+                    control_entity=load[CONF_CONTROL_ENTITY],
+                    run_entity=load.get(CONF_RUN_ENTITY) if buttons else None,
+                    run_state=load.get(CONF_RUN_STATE, DEFAULT_RUN_STATE) if buttons else None,
+                    paused_state=(
+                        load.get(CONF_PAUSED_STATE, DEFAULT_PAUSED_STATE) if buttons else None
+                    ),
+                    power_entity=load.get(CONF_POWER_ENTITY),
+                    phases=next(x.phases for x in self.settings.loads if x.key == action.load),
                 )
                 self.state = replace(self.state, shed={**self.state.shed, action.load: record})
                 await self._persist()
@@ -467,7 +584,11 @@ class Shedding:
             return
         # Real records stay: the next evaluation restores them in any mode.
         # Pretend ones go; shadow history stays, apart from the real one.
-        self.shadow_state = replace(self.shadow_state, shed={}, last_action_ts=None)
+        # An overload is timed afresh in the new mode.
+        self.shadow_state = replace(
+            self.shadow_state, shed={}, last_action_ts=None, over_since={}, reported=frozenset()
+        )
+        self.state = replace(self.state, over_since={}, reported=frozenset())
         self.mode = mode
 
     # Presentation

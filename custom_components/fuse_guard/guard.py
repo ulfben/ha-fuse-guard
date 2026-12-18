@@ -129,6 +129,9 @@ class FuseGuard:
         self.target_w: float = float(self.load.get(CONF_TARGET_W, 0))
         self.state = GuardState(ceiling_w=0.0, started_ts=0.0)
         self.decision: Decision | None = None
+        # When the throttle last asked the battery for less. Shedding waits
+        # until a reading taken after that could show it.
+        self._reduction_ts: float | None = None
         self.phases: dict[str, PhaseSample] = {}
         self.history: deque[dict[str, Any]] = deque(maxlen=HISTORY_LENGTH)
         self.stats = RollingStats()
@@ -406,8 +409,7 @@ class FuseGuard:
         else:
             await self._throttle(now, inputs)
         # The throttle goes first: shedding only acts when it has nothing left,
-        # and its last cut has had time to show.
-        cut_ts = self.state.last_cut_ts
+        # and its last reduction has had time to show.
         relief = (
             self.mode == MODE_ACTIVE
             and self.decision is not None
@@ -415,7 +417,7 @@ class FuseGuard:
             and (
                 self.decision.requested_w > 0
                 or (inputs.actual_w or 0.0) > _STILL_DRAWING_W
-                or (cut_ts is not None and 0 <= now - cut_ts < self.options[CONF_SHED_RESPONSE_S])
+                or not self._reduction_settled(now)
             )
         )
         await self.shedding.evaluate(now, self.phases, relief)
@@ -428,11 +430,30 @@ class FuseGuard:
                 shed.nothing_to_shed,
             )
 
+    def _reduction_settled(self, now: float) -> bool:
+        """The battery's last reduction can show: the response time has passed
+        and every phase has a reading taken after that."""
+        if self._reduction_ts is None:
+            return True
+        shown = self._reduction_ts + self.options[CONF_SHED_RESPONSE_S]
+        if now < shown:
+            return False
+        for sample in self.phases.values():
+            if sample is None:
+                continue
+            newest = max((ts for _, ts in sample.readings), default=sample.timestamp)
+            if newest is None or newest < shown:
+                return False
+        return True
+
     async def _throttle(self, now: float, inputs: Inputs) -> None:
         settings = self._settings()
         decision = decide(settings, inputs, self.state)
         self._record_stats(now, settings, decision)
         previous = self.decision
+        # A real reduction, not a cut that re-stamps a setpoint already at 0.
+        if previous is not None and decision.requested_w < previous.requested_w:
+            self._reduction_ts = now
         self.decision = decision
         if self.mode == MODE_SHADOW and decision.write_w is not None:
             # Nothing was written, so don't pretend the setpoint is on its way.

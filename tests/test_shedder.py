@@ -332,14 +332,26 @@ def test_shadow_plays_out_without_touching_anything() -> None:
     assert [k for k, _ in sim.kinds()].count(ActionKind.FORCED_RESTORE) >= 1
 
 
-def test_removed_load_keeps_its_record_for_the_runtime() -> None:
-    # The runtime restores it from the record, then drops it.
-    record = ShedRecord(since=T0, expected_w=1000, stage=Stage.OFF)
-    sim = Sim(state=ShedState(shed={"gone": record}, history={"gone": (T0,)}))
+def test_a_removed_load_is_restored_and_watched_until_it_runs() -> None:
+    gone = replace(WASHER, key="gone", name="Gone", removed=True)
+    settings = replace(SETTINGS, loads=(*SETTINGS.loads, gone))
+    record = ShedRecord(since=T0, expected_w=1000, stage=Stage.OFF, off_since=T0)
+    sim = Sim(settings=settings, house={"l1": 3, "l2": 3, "l3": 22})
+    sim.state = ShedState(shed={"gone": record}, history={"gone": (T0,)})
+    sim.power["gone"] = 1000
+    sim.running["gone"] = Running.STOPPED
+    sim.obey_restore = False
     sim.step()
-    assert sim.state.shed["gone"] == record
+    # No room on L3, and it was off for no time: restored anyway.
+    assert sim.kinds() == [(ActionKind.RESTORE, "gone")]
+    assert sim.state.shed["gone"].stage is Stage.RESTORING
     assert "gone" not in sim.state.history
-    assert sim.last.reserved_a == {}
+    sim.run(5 * MIN + 10)  # still off: sent again
+    assert (ActionKind.RETRY, "gone") in sim.kinds()
+    sim.running["gone"] = Running.RUNNING
+    sim.run(60)
+    assert "gone" not in sim.state.shed
+    assert all(key != "gone" for kind, key in sim.kinds() if kind is ActionKind.SHED)
 
 
 def test_disabled_load_is_skipped() -> None:
@@ -479,6 +491,61 @@ def test_restore_all_brings_each_back_and_sheds_nothing() -> None:
         sim.step(restore_all=True, restore_reason="restart")
     assert sim.kinds() == [(ActionKind.RESTORE, "washer"), (ActionKind.RESTORE, "dishwasher")]
     assert sim.actions[1][0] - sim.actions[0][0] == 10  # one per evaluation
+
+
+# Second review of PR #1: timing.
+
+
+def test_restored_room_is_kept_until_a_reading_could_show_it() -> None:
+    record = ShedRecord(since=T0 - 900, expected_w=1900, stage=Stage.RESTORED, stage_ts=T0 - 60)
+    loads = {"washer": LoadSnapshot(1900, Running.RUNNING)}
+    state = ShedState(shed={"washer": record})
+    old = decide_shed(SETTINGS, ShedInputs(T0, {"l3": sample(12, T0 - 50)}, loads, False), state)
+    assert "washer" in old.state.shed
+    assert old.reserved_a == {"l3": 1900 / 230 + 0.5}
+    new = decide_shed(SETTINGS, ShedInputs(T0, {"l3": sample(20, T0)}, loads, False), state)
+    assert "washer" not in new.state.shed
+
+
+def test_a_retry_waits_for_room_like_a_restore() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 6}, obey_restore=False)
+    sim.run(70)
+    sim.running["dishwasher"] = Running.GONE
+    sim.run(11 * MIN)
+    assert sim.kinds()[-1] == (ActionKind.RESTORE, "washer")
+    sim.house["l3"] = 24  # no room any more
+    sim.run(10 * MIN)
+    assert (ActionKind.RETRY, "washer") not in sim.kinds()
+    record = sim.state.shed["washer"]
+    assert (record.stage, record.retry) == (Stage.OFF, True)
+    assert sim.last.status["washer"][0] is LoadStatus.SHED
+    sim.house["l3"] = 6
+    sim.run(MIN)
+    assert sim.kinds()[-1] == (ActionKind.RETRY, "washer")
+
+
+def test_minimum_off_time_counts_from_the_pause() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 10}, obey=False)
+    sim.power["dishwasher"] = 0
+    sim.run(70)
+    assert sim.kinds() == [(ActionKind.SHED, "washer")]
+    sim.run(8 * MIN)  # still running: failed, but watched for a late pause
+    assert sim.state.shed["washer"].failed
+    sim.running["washer"] = Running.STOPPED
+    paused = sim.now - T0
+    sim.house["l3"] = 2
+    sim.run(20 * MIN)
+    restored = next(t for t, kind, _ in sim.actions if kind is ActionKind.RESTORE)
+    assert restored - paused >= 10 * MIN
+
+
+def test_a_forced_restore_gets_at_least_the_minimum_on_time() -> None:
+    loads = (replace(WASHER, protect_s=MIN), DISHWASHER, LN35)
+    sim = Sim(settings=replace(SETTINGS, loads=loads), house={"l1": 3, "l2": 3, "l3": 16})
+    sim.power["dishwasher"] = 0
+    sim.run(31 * MIN + 70)
+    forced = next(t for t, kind, _ in sim.actions if kind is ActionKind.FORCED_RESTORE)
+    assert sim.state.protected_until["washer"] >= T0 + forced + 10 * MIN
 
 
 # The throttle's side: room kept for shed loads.

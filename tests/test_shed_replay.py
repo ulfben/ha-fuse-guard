@@ -157,10 +157,10 @@ def test_recorded_evening() -> None:
 
 def test_shedding_keeps_l3_under_the_fuse() -> None:
     recorded, result = replay()
-    # 28 minutes over drops to about 6.5: the 60 s shedding delay of each new
+    # 28 minutes over drops to under 7: the 60 s shedding delay of each new
     # overload, short spikes, and 3 minutes at 36 min with the washer just
     # back on (its minimum on time) and the dishwasher between heating blocks.
-    # Recorded: 1680 s, replay: 390 s.
+    # Recorded: 1680 s, replay: 400 s.
     assert result.over_s <= 7 * 60
     sheds = [a for a in result.actions if a[1] is ActionKind.SHED]
     assert sheds[0][2] == "washer"  # the pause goes first

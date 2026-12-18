@@ -73,6 +73,12 @@ class ShedLoadSettings:
     limit_day: int  # sheds allowed per 24 h
     min_on_s: float = 600.0  # not shed again this soon after it runs again
     keep_off: bool = False  # at the maximum off time: keep it off until there's room
+    removed: bool = False  # no longer configured: never shed, restored at once
+
+    @property
+    def forced_protect_s(self) -> float:
+        """Left alone after a forced restore: at least its minimum on time."""
+        return max(self.protect_s, self.min_on_s)
 
 
 @dataclass(frozen=True)
@@ -114,10 +120,24 @@ class ShedRecord:
     forced: bool = False  # restored at the maximum off time
     overdue: bool = False  # reported past its maximum off time
     room_since: float | None = None  # reading time the room to restore it appeared
+    off_since: float | None = None  # when the load reported off: off times count from here
+    retry: bool = False  # a restore that didn't take: the next one is a retry
     restore_value: str | None = None  # e.g. the HVAC mode to go back to
+    # How to restore and watch the load the guard shed, whatever the config
+    # says now (filled in by the runtime).
     method: str | None = None
     restore_entity: str | None = None
     name: str | None = None
+    control_entity: str | None = None
+    run_entity: str | None = None
+    run_state: str | None = None
+    paused_state: str | None = None
+    power_entity: str | None = None
+    phases: tuple[str, ...] | None = None
+
+    @property
+    def off_ts(self) -> float:
+        return self.off_since if self.off_since is not None else self.since
 
 
 @dataclass(frozen=True)
@@ -194,7 +214,9 @@ def _eligibility(
             return LoadStatus.SHED, "being restored"
         if record.failed:
             return LoadStatus.SHED, "shed didn't take; watching for a late pause"
-        return LoadStatus.SHED, f"off for {int((now - record.since) // 60)} min"
+        return LoadStatus.SHED, f"off for {int((now - record.off_ts) // 60)} min"
+    if load.removed:
+        return LoadStatus.DISABLED, "removed from load shedding"
     if snap is not None and not snap.enabled:
         return LoadStatus.DISABLED, "shedding disabled"
     if snap is None or snap.running is None:
@@ -264,9 +286,8 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
     """Return at most one action, the new state and each load's status."""
     s, i, now = settings, inputs, inputs.now
     by_key = {load.key: load for load in s.loads}
-    # Records of loads no longer configured stay: the runtime restores them
-    # from what the record says. Their history goes.
-    history = {k: _shed_times(state, k, now) for k in by_key}
+    # The runtime passes a removed load in while the guard still owns it.
+    history = {k: _shed_times(state, k, now) for k, load in by_key.items() if not load.removed}
     protected = {k: t for k, t in state.protected_until.items() if k in by_key and t > now}
     state = replace(state, history=history, protected_until=protected)
 
@@ -317,13 +338,20 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
         nonlocal state
         load = by_key[key]
         if i.simulate:
-            after = now + (load.protect_s if changes.get("forced") else load.min_on_s)
+            after = now + (load.forced_protect_s if changes.get("forced") else load.min_on_s)
             state = _protect(_drop(state, key), key, after)
         else:
             state = _set_record(
                 state,
                 key,
-                replace(record, stage=Stage.RESTORING, stage_ts=now, room_since=None, **changes),
+                replace(
+                    record,
+                    stage=Stage.RESTORING,
+                    stage_ts=now,
+                    room_since=None,
+                    retry=False,
+                    **changes,
+                ),
             )
 
     records = sorted(
@@ -337,7 +365,8 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
             break
         snap, load = i.loads.get(key), by_key[key]
         if record.stage is Stage.RESTORED:
-            if record.stage_ts is None or now - record.stage_ts >= s.response_s:
+            # Keep its room until a reading taken after it could show.
+            if record.stage_ts is None or fresh_after(load.phases, record.stage_ts + s.response_s):
                 state = _drop(state, key)
             continue
         if snap is None or snap.running is None:
@@ -348,14 +377,16 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
             break
         if i.simulate:
             if record.stage is Stage.SHEDDING:
-                state = _set_record(state, key, replace(record, stage=Stage.OFF, stage_ts=now))
+                state = _set_record(
+                    state, key, replace(record, stage=Stage.OFF, stage_ts=now, off_since=now)
+                )
             continue
         stopped = snap.running is Running.STOPPED
         if record.stage is Stage.SHEDDING:
             if stopped:
                 # Taken. Its power reading may lag; the meters decide whether
                 # it was enough, not this.
-                record = replace(record, stage=Stage.OFF, stage_ts=now, failed=False)
+                record = replace(record, stage=Stage.OFF, stage_ts=now, off_since=now, failed=False)
                 state = _set_record(state, key, record)
             elif not record.failed and now - record.since >= s.response_s:
                 state = _protect(
@@ -381,28 +412,60 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
                 )
         elif record.stage is Stage.RESTORING:
             if not stopped:
-                after = now + (load.protect_s if record.forced else load.min_on_s)
+                after = now + (load.forced_protect_s if record.forced else load.min_on_s)
                 state = _protect(
                     _set_record(state, key, replace(record, stage=Stage.RESTORED, stage_ts=now)),
                     key,
                     after,
                 )
             elif record.stage_ts is None or now - record.stage_ts >= RESTORE_RETRY_S:
-                restoring(key, record)
-                act(ActionKind.RETRY, key, f"restore {load.name} again: still off")
+                # Still off: back to waiting for room (or the maximum, or a
+                # restore_all), so a retry follows the same rules as a restore.
+                state = _set_record(
+                    state,
+                    key,
+                    replace(record, stage=Stage.OFF, stage_ts=now, room_since=None, retry=True),
+                )
+
+    def restore_kind(record: ShedRecord, kind: ActionKind) -> ActionKind:
+        return ActionKind.RETRY if record.retry else kind
+
+    def again(record: ShedRecord) -> str:
+        return " (again: the last restore didn't take)" if record.retry else ""
 
     # 2. Restore.
+    def off_and_reachable(key: str, record: ShedRecord) -> bool:
+        snap = i.loads.get(key)
+        return (
+            key in by_key
+            and record.stage is Stage.OFF
+            and snap is not None
+            and snap.running is not None
+        )
+
+    if action is None:
+        # A load removed from shedding comes back now, whatever the room.
+        for key, record in sorted(state.shed.items(), key=lambda kr: kr[1].since):
+            if off_and_reachable(key, record) and by_key[key].removed:
+                restoring(key, record)
+                act(
+                    restore_kind(record, ActionKind.RESTORE),
+                    key,
+                    f"restore {by_key[key].name}: removed from load shedding{again(record)}",
+                )
+                break
     if action is not None:
         pass
     elif i.restore_all:
         for key, record in sorted(state.shed.items(), key=lambda kr: kr[1].since):
-            snap = i.loads.get(key)
-            if key not in by_key or record.stage is not Stage.OFF:
-                continue
-            if snap is None or snap.running is None:
+            if not off_and_reachable(key, record):
                 continue
             restoring(key, record)
-            act(ActionKind.RESTORE, key, f"restore {by_key[key].name}: {i.restore_reason}")
+            act(
+                restore_kind(record, ActionKind.RESTORE),
+                key,
+                f"restore {by_key[key].name}: {i.restore_reason}{again(record)}",
+            )
             break
     else:
         # Rooms count what is already on its way back.
@@ -440,15 +503,16 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
         # Past the maximum off time first, each load on its own clock.
         for key, record in candidates:
             load = by_key[key]
-            off_s = now - record.since
+            off_s = now - record.off_ts
             if off_s < load.max_off_s or not settled:
                 continue
             if not load.keep_off:
                 restoring(key, record, forced=True)
                 act(
-                    ActionKind.FORCED_RESTORE,
+                    restore_kind(record, ActionKind.FORCED_RESTORE),
                     key,
-                    f"restore {load.name}: off for {int(off_s // 60)} min (maximum)",
+                    f"restore {load.name}: off for {int(off_s // 60)} min (maximum)"
+                    + again(record),
                 )
                 break
             if not record.overdue:
@@ -465,7 +529,7 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
                 load = by_key[key]
                 newest = min((reading_ts.get(p) or 0.0) for p in load.phases)
                 if (
-                    now - record.since >= load.min_off_s
+                    now - record.off_ts >= load.min_off_s
                     and record.room_since is not None
                     and newest - record.room_since >= s.restore_hold_s
                     and fresh_after(
@@ -477,7 +541,11 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
                 ):
                     need_a = s.amps(load, record.expected_w)
                     restoring(key, record)
-                    act(ActionKind.RESTORE, key, f"restore {load.name}: room for {need_a:.1f} A")
+                    act(
+                        restore_kind(record, ActionKind.RESTORE),
+                        key,
+                        f"restore {load.name}: room for {need_a:.1f} A{again(record)}",
+                    )
                     break
 
     # 3. Shed: a sustained overload the throttle can't fix.
@@ -507,6 +575,7 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
                     for phase in due
                     for load in s.loads
                     if phase in load.phases
+                    and not load.removed
                     and _eligibility(load, i.loads.get(load.key), state, now)[0] is LoadStatus.READY
                 ),
                 None,
@@ -520,7 +589,13 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
                     state,
                     shed={
                         **state.shed,
-                        key: ShedRecord(since=now, expected_w=power, stage=stage, stage_ts=now),
+                        key: ShedRecord(
+                            since=now,
+                            expected_w=power,
+                            stage=stage,
+                            stage_ts=now,
+                            off_since=now if i.simulate else None,
+                        ),
                     },
                     history={**state.history, key: (*state.history.get(key, ()), now)},
                 )
@@ -542,7 +617,7 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
                     reasons = [
                         f"{load.name}: {_eligibility(load, i.loads.get(load.key), state, now)[1]}"
                         for load in s.loads
-                        if phase in load.phases
+                        if phase in load.phases and not load.removed
                     ]
                     act(
                         ActionKind.NOTHING,

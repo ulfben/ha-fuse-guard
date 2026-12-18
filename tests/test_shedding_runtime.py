@@ -381,6 +381,12 @@ async def test_a_removed_load_is_still_restored(
     await hass.async_block_till_done()
     await advance(hass, freezer, 10, l3=12)
     assert [c.data for c in calls["switch.turn_on"]] == [{"entity_id": "switch.dishwasher"}]
+    # Owned until the dishwasher it shed shows on again.
+    assert "dishwasher" in entry.runtime_data.shedding.state.shed
+    await advance(hass, freezer, 6 * 60, l3=12)  # the turn_on didn't take: sent again
+    assert len(calls["switch.turn_on"]) == 2
+    hass.states.async_set("switch.dishwasher", "on")
+    await advance(hass, freezer, 60, l3=20)
     assert entry.runtime_data.shedding.state.shed == {}
 
 
@@ -394,3 +400,122 @@ async def test_shadow_sheds_do_not_use_up_real_limits(
     await set_shed_mode(hass, "active")
     await advance(hass, freezer, 70, l3=20)
     assert [c.data for c in calls["switch.turn_off"]] == [{"entity_id": "switch.dishwasher"}]
+
+
+# Second review of PR #1.
+
+
+async def test_a_battery_already_at_zero_does_not_hold_up_shedding(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, events = setup
+    written: list[float] = []
+
+    async def set_value(call) -> None:
+        written.append(call.data["value"])
+        hass.states.async_set(SETPOINT, str(call.data["value"]), {"unit_of_measurement": "W"})
+
+    hass.services.async_register("number", "set_value", set_value)
+    hass.states.async_set(EMS_MODE, "2")  # grid charging
+    hass.states.async_set(COMMAND, "170")
+    await hass.services.async_call(
+        "select", "select_option", {"entity_id": "select.house_mode", "option": "active"}, True
+    )
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 4 * 60, l3=24)  # 24 A: the battery goes to 0 and stays there
+    assert written and written[-1] == 0
+    assert ("shed", "Washer") in shed_events(events)
+    assert calls["button.press"][0].data == {"entity_id": "button.washer_pause"}
+
+
+async def test_an_edited_load_is_watched_and_restored_as_it_was_shed(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, events = setup
+    set_loads(hass, washer=60)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert [c.data for c in calls["switch.turn_off"]] == [{"entity_id": "switch.dishwasher"}]
+    hass.states.async_set("switch.dishwasher", "off")
+    hass.states.async_set("switch.new_plug", "on")
+    loads = [
+        {**load, CONF_CONTROL_ENTITY: "switch.new_plug"}
+        if load.get(CONF_LOAD_ID) == "dishwasher"
+        else load
+        for load in SHED_OPTIONS[CONF_LOADS]
+    ]
+    hass.config_entries.async_update_entry(entry, options={**SHED_OPTIONS, CONF_LOADS: loads})
+    await hass.async_block_till_done()
+    # The reload restored the plug it cut, not the new one.
+    assert [c.data for c in calls["switch.turn_on"]] == [{"entity_id": "switch.dishwasher"}]
+    await advance(hass, freezer, 30, l3=20)
+    # The new plug being on is not the old one back on: still waiting for it.
+    assert ("released", "Dishwasher") not in shed_events(events)
+    assert entry.runtime_data.shedding.state.shed["dishwasher"].stage.value == "restoring"
+    hass.states.async_set("switch.dishwasher", "on")
+    await advance(hass, freezer, 60, l3=20)
+    assert "dishwasher" not in entry.runtime_data.shedding.state.shed
+
+
+async def test_a_load_removed_while_restoring_is_still_seen_back_on(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, _ = setup
+    await shed_washer(hass, freezer, calls)
+    await advance(hass, freezer, 11 * 60, l3=6)
+    assert calls["button.press"][-1].data == {"entity_id": "button.washer_resume"}
+    loads = [load for load in SHED_OPTIONS[CONF_LOADS] if load.get(CONF_LOAD_ID) != "washer"]
+    hass.config_entries.async_update_entry(entry, options={**SHED_OPTIONS, CONF_LOADS: loads})
+    await hass.async_block_till_done()
+    await advance(hass, freezer, 6 * 60, l3=6)  # still paused: resumed again
+    assert [c.data for c in calls["button.press"]][-1] == {"entity_id": "button.washer_resume"}
+    assert len(calls["button.press"]) == 3
+    set_loads(hass, washer=1900, washer_state="run")
+    await advance(hass, freezer, 60, l3=14)
+    assert entry.runtime_data.shedding.state.shed == {}
+
+
+async def test_stopping_does_not_resume_a_finished_program(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, events = setup
+    await shed_washer(hass, freezer, calls)
+    set_loads(hass, washer=0, washer_state="finished")
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert len(calls["button.press"]) == 1
+    assert shed_events(events)[-1] == ("released", "Washer")
+
+
+async def test_stopping_keeps_a_mode_set_by_hand(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, events = setup
+    set_loads(hass, washer=60, dishwasher=60, ln35=900)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l2=24)
+    assert [c.data for c in calls["climate.set_hvac_mode"]] == [
+        {"entity_id": "climate.ln35", "hvac_mode": "off"}
+    ]
+    hass.states.async_set("climate.ln35", "off", {"hvac_modes": ["off", "heat", "cool"]})
+    await advance(hass, freezer, 10, l2=20)
+    hass.states.async_set("climate.ln35", "cool", {"hvac_modes": ["off", "heat", "cool"]})
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert len(calls["climate.set_hvac_mode"]) == 1
+    assert shed_events(events)[-1] == ("released", "LN35")
+
+
+async def test_an_overload_is_timed_afresh_after_a_mode_change(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, _ = setup
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 50, l3=20)
+    await set_shed_mode(hass, "off")
+    await advance(hass, freezer, 60, l3=20)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 50, l3=20)
+    assert calls["button.press"] == []
+    await advance(hass, freezer, 20, l3=20)
+    assert calls["button.press"][0].data == {"entity_id": "button.washer_pause"}

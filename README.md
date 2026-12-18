@@ -289,8 +289,8 @@ There are three ways to take a load off:
 How it decides:
 
 1. **The throttle goes first.** A load is only shed while the throttled load
-   has nothing left to give: it is inactive, or at 0 W and its last cut has
-   shown in the meters.
+   has nothing left to give: it is inactive, or at 0 W and its last reduction
+   has shown in the meters.
 2. **Only a lasting overload** counts: the phase must stay over the limit for
    60 s, in readings taken that far apart. That ignores the short spikes of
    compressors and heaters starting.
@@ -299,18 +299,25 @@ How it decides:
    default), and within its cycle limit. The next one follows only if a
    reading taken 30 s later is still over. A shed counts once the appliance
    itself reports paused or off.
-4. **It comes back** after its minimum off time, once its phase has room
-   for what it drew plus 0.5 A for 30 s. After its maximum off time it comes
-   back anyway (or, if you choose, stays off until there is room). The guard
-   keeps watching until the appliance runs again, and sends the restore again
-   every 5 minutes if it doesn't. Once it runs, it isn't shed again for its
-   minimum on time. While a load is off, the throttled load leaves room for
-   it, so the battery can't take that room and keep it off.
+4. **It comes back** after its minimum off time, counted from when it
+   reported off, once its phase has room for what it drew plus 0.5 A for
+   30 s. After its maximum off time it comes back anyway (or, if you choose,
+   stays off until there is room). The guard keeps watching until the
+   appliance runs again. If it hasn't after 5 minutes, the restore is sent
+   again by the same rules: once there is room, or at the maximum off time.
+   Once it runs, it isn't shed again for its minimum on time, or after a
+   forced restore for the longer of that and the time it is left alone.
+   While a load is off, and until a reading taken after it came back, the
+   throttled load leaves room for it, so the battery can't take that room
+   and keep it off.
 5. **It only turns back on what it turned off itself.** If you turn the load
-   back on, or its program ends, the guard lets it go. A restart, switching
-   shedding off, or changing the settings brings back everything it shed, even
-   a load you removed from the list. What it shed is saved before the load is
-   touched, so this holds after a crash too.
+   back on, change its mode by hand, or its program ends, the guard lets it
+   go, also when Home Assistant is stopping. A restart, switching shedding
+   off, or changing the settings brings back everything it shed, even a load
+   you removed from the list or whose entities you changed: the guard
+   restores, and watches, the appliance it actually shed. What it shed is
+   saved before the load is touched, so this holds after a crash too.
+   Switching shedding off or on starts the timing of an overload afresh.
 
 | Per load | Pause or climate | Switch |
 |---|---|---|

@@ -456,8 +456,12 @@ only when the phase is still over after the shed delay **and** the throttle has
 no relief left:
 
 - the adjustable load is inactive; **or**
-- its setpoint is 0, it no longer draws (under 100 W), and its last cut was at
-  least the shedding response time ago, so that cut has shown in the meters.
+- its setpoint is 0, it no longer draws (under 100 W), and its last
+  **reduction** has shown in the meters: the shedding response time has passed
+  since the setpoint last went down, and every phase has a reading taken after
+  that. A cut that re-stamps a setpoint already at 0 is not a reduction: the
+  throttle keeps cutting while the phase is over, so counting those would hold
+  shedding off for as long as the overload lasted.
 
 When charging, the battery's relief (up to 8.7 A per phase at 6 kW) is used up
 in two or three cuts. It never takes 60 s, so in practice "battery first" adds no delay.
@@ -465,8 +469,9 @@ in two or three cuts. It never takes 60 s, so in practice "battery first" adds n
 While a switched load is shed, the throttle's recovery **reserves room** for
 it. Recovery uses headroom − (expected power ÷ V + the restore margin, for each
 shed load on that phase) instead of the full headroom. The room stays reserved
-until the restored load runs again and the response time has passed, so the
-meters show its draw before the battery may take more. Otherwise the battery would take back the
+until the restored load runs again and every one of its phases has a reading
+taken at least the response time after that, so the meters show its draw
+before the battery may take more. Otherwise the battery would take back the
 room the dishwasher needs, and the dishwasher would stay off until its maximum
 off time.
 
@@ -498,10 +503,10 @@ episode, with the reason for each load (e.g. "dishwasher idle (64 W)",
 
 | Setting | Default | Why |
 |---|---|---|
-| Minimum off | 10 min (plug cut: 15 min) | Per load; see Cycle limit. Shorter just moves the overload a few minutes |
+| Minimum off | 10 min (plug cut: 15 min) | Per load, from when the load reported off (a pause can land minutes late); see Cycle limit. Shorter just moves the overload a few minutes |
 | Restore when | headroom on its phase ≥ expected power ÷ V + 0.5 A, held for 30 s | Expected power = what it drew just before the shed |
-| Maximum off | 30 min | Then restore anyway; see below |
-| Protected after forced restore or failed shed | 15 min | Not shed again; the guard moves to the next load |
+| Maximum off | 30 min | From when it reported off. Then restore anyway; see below |
+| Protected after forced restore or failed shed | 15 min | Not shed again; the guard moves to the next load. After a forced restore, at least the minimum on time |
 | Minimum on | 10 min | After it runs again, restored by the guard or by someone else. Without it the washer could be paused again 80 s after a restore |
 | At maximum off | Restore | Per load: or keep it off, log "overdue" once, and wait for room |
 
@@ -527,19 +532,29 @@ stateDiagram-v2
     Shedding --> Shedding: still running after 30 s, failed, protected
     Shedding --> [*]: still running at minimum off
     Off --> Restoring: room, maximum off, or bring everything back
-    Restoring --> Restoring: still off after 5 min, sent again
+    Restoring --> Off: still off after 5 min, restored again by the same rules
     Restoring --> Restored: load runs again, minimum on time starts
-    Restored --> [*]: after the response time
+    Restored --> [*]: a reading after the response time
     Off --> [*]: someone else turned it on, or program ended
 ```
 
 The record is written to disk **before** the shed command goes out, with how
-to undo it: method, entity, HVAC mode and name. So a crash right after a shed
-still restores it, and a load that is edited or removed from the config is
-still restored the way it went off. A restore is only done when the load runs
-again; until then the record stays, its room stays reserved, and the restore is
-sent again every 5 minutes. It gives a load up without acting ("released" in
-the logbook) when:
+to undo it and how to see that it worked: method, the entities (control,
+resume, run indicator with its run and paused states, power), HVAC mode,
+phases and name. So a crash right after a shed still restores it. While the
+guard owns a load, it watches and restores the appliance in the record, not
+the one in the config: if you point a load at another plug, the new plug being
+on doesn't count as the old one back on. A load removed from the config is
+restored at once, whatever the room, and then goes through the same stages as
+any other until it runs again.
+
+A restore is only done when the load runs again; until then the record stays
+and its room stays reserved. If it still hasn't run after 5 minutes, it goes
+back to Off and is restored again by the same rules as the first time: once
+there is room, at the maximum off time, or when everything is brought back.
+So a load set to stay off at its maximum isn't pushed back onto a phase that
+has filled up meanwhile. It gives a load up without acting ("released" in the
+logbook) when:
 - the load runs again after the shed had taken: someone turned the plug on,
   pressed resume or picked another HVAC mode;
 - the program ends or is cancelled (the run indicator is neither the run nor
@@ -552,10 +567,14 @@ is back.
 restored, one per evaluation, before anything is shed: HA was down for an
 unknown time. A load whose program ended meanwhile, or that someone turned
 back on, is released instead. Unloading the entry (every options change
-reloads it) sends a restore for each load still off and keeps the records, so
-the next start checks each one runs. Switching shedding to `off` or `shadow`
+reloads it) checks each load first, the same way: one running again or whose
+program ended is released, one that can't be read is left for the next start,
+and the rest get a restore. The records stay, so the next start checks each
+one runs. So a finished wash isn't resumed, and an LN35 switched to cooling
+by hand isn't put back on heating. Switching shedding to `off` or `shadow`
 keeps the real records too, and keeps restoring them, in that mode, until each
-load runs again. A Home Connect button that was never pressed is `unknown`,
+load runs again. Any mode change also forgets when the current overload
+started: in the new mode it must last the full shed delay again. A Home Connect button that was never pressed is `unknown`,
 which counts as available. If HA dies while a load is off, it stays off. A Shelly gen1 plug can set
 "auto on after N s" in its own web UI, set to the maximum off time, as a
 hardware fallback (it also applies to manual offs). The Home Connect pause
@@ -637,7 +656,7 @@ are never touched by it.
   calls, restart, release), `test_shed_flow.py`, and `test_shed_replay.py`.
   The replay runs 2026-12-14 21:20–01:00 with each appliance's program
   advancing only while it runs. L3 time at or over 16.2 A drops from 28 min to
-  6.5 min: the 60 s delay of each overload, spikes, and 3 minutes when the
+  6 min 40 s: the 60 s delay of each overload, spikes, and 3 minutes when the
   washer had just come back (minimum on time) and the dishwasher was between
   heating blocks. The washer is paused twice and finishes 26 minutes later;
   the dishwasher's power is never cut.
