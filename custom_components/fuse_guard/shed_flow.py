@@ -18,6 +18,7 @@ from homeassistant.helpers import selector
 
 from .const import (
     CONF_CONTROL_ENTITY,
+    CONF_KEEP_OFF,
     CONF_KIND,
     CONF_LIMIT_COUNT,
     CONF_LIMIT_DAY,
@@ -29,6 +30,7 @@ from .const import (
     CONF_METHOD,
     CONF_MIN_DRAW_W,
     CONF_MIN_OFF_MIN,
+    CONF_MIN_ON_MIN,
     CONF_NAME,
     CONF_PAUSED_STATE,
     CONF_PHASES,
@@ -118,7 +120,9 @@ def _load_schema(method: str, phases: int, count: int) -> vol.Schema:
             vol.Required(CONF_MIN_DRAW_W): _number(0, 10000, 10, UnitOfPower.WATT),
             vol.Required(CONF_MIN_OFF_MIN): _number(1, 240, 1, "min"),
             vol.Required(CONF_MAX_OFF_MIN): _number(2, 480, 1, "min"),
+            vol.Required(CONF_KEEP_OFF): selector.BooleanSelector(),
             vol.Required(CONF_PROTECT_MIN): _number(0, 240, 1, "min"),
+            vol.Required(CONF_MIN_ON_MIN): _number(0, 240, 1, "min"),
             vol.Required(CONF_LIMIT_COUNT): _number(1, 20, 1),
             vol.Required(CONF_LIMIT_WINDOW_MIN): _number(10, 1440, 1, "min"),
             vol.Required(CONF_LIMIT_DAY): _number(1, 50, 1),
@@ -149,7 +153,10 @@ def _stored(values: dict[str, Any]) -> dict[str, Any]:
     stored = {k: v for k, v in values.items() if k not in (CONF_POSITION, SECTION_LIMITS)}
     stored.update(values.get(SECTION_LIMITS) or {})
     for key in _LIMIT_KEYS:
-        stored[key] = int(stored[key]) if key != CONF_MIN_DRAW_W else float(stored[key])
+        if key == CONF_KEEP_OFF:
+            stored[key] = bool(stored[key])
+        else:
+            stored[key] = int(stored[key]) if key != CONF_MIN_DRAW_W else float(stored[key])
     return stored
 
 

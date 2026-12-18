@@ -13,6 +13,8 @@ LIMITS = {
     "min_off_min": 10,
     "max_off_min": 30,
     "protect_min": 15,
+    "min_on_min": 10,
+    "keep_off": False,
     "limit_count": 2,
     "limit_window_min": 60,
     "limit_day": 6,

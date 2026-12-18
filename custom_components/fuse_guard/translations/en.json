@@ -289,7 +289,9 @@
               "min_draw_w": "Minimum draw",
               "min_off_min": "Minimum off time",
               "max_off_min": "Maximum off time",
-              "protect_min": "Protection after a forced restore",
+              "keep_off": "Keep it off at the maximum off time",
+              "protect_min": "Left alone after a forced restore or a failed shed",
+              "min_on_min": "Minimum on time",
               "limit_count": "Sheds per window",
               "limit_window_min": "Window",
               "limit_day": "Sheds per 24 hours"
@@ -297,8 +299,10 @@
             "data_description": {
               "min_draw_w": "Only shed while the load draws at least this much. Shedding an appliance between its heating blocks gains nothing.",
               "min_off_min": "It stays off at least this long, then comes back once there is room for it.",
-              "max_off_min": "Then it comes back even without room, so a program is never held off for good.",
-              "protect_min": "After coming back at the maximum off time it is not shed again for this long; the guard moves on to the next load.",
+              "max_off_min": "Then it comes back even without room, so a program is never held off for good (unless kept off, below).",
+              "keep_off": "At the maximum off time, keep it off and log that it is overdue instead, until there is room. For loads that would rather wait than overload the fuse.",
+              "protect_min": "After coming back at the maximum off time, or a shed that did not take, it is not shed again for this long; the guard moves on to the next load.",
+              "min_on_min": "After it runs again, whether the guard restored it or someone else did, it is not shed again for this long.",
               "limit_count": "At most this many sheds per window. A power cut is harder on an appliance than a pause: give a plug fewer.",
               "limit_day": "At most this many sheds in any 24 hours."
             }

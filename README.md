@@ -289,21 +289,28 @@ There are three ways to take a load off:
 How it decides:
 
 1. **The throttle goes first.** A load is only shed while the throttled load
-   has nothing left to give: it is inactive, or already at 0 W.
+   has nothing left to give: it is inactive, or at 0 W and its last cut has
+   shown in the meters.
 2. **Only a lasting overload** counts: the phase must stay over the limit for
-   60 s. That ignores the short spikes of compressors and heaters starting.
+   60 s, in readings taken that far apart. That ignores the short spikes of
+   compressors and heaters starting.
 3. **One load at a time**, the first one in your order that is on the
    overloaded phase, running, drawing at least its minimum (500 W by
    default), and within its cycle limit. The next one follows only if a
-   reading taken 30 s later is still over.
+   reading taken 30 s later is still over. A shed counts once the appliance
+   itself reports paused or off.
 4. **It comes back** after its minimum off time, once its phase has room
    for what it drew plus 0.5 A for 30 s. After its maximum off time it comes
-   back anyway, and is then left alone for a while. While a load is off, the
-   throttled load leaves room for it, so the battery can't take that room
-   and keep it off.
+   back anyway (or, if you choose, stays off until there is room). The guard
+   keeps watching until the appliance runs again, and sends the restore again
+   every 5 minutes if it doesn't. Once it runs, it isn't shed again for its
+   minimum on time. While a load is off, the throttled load leaves room for
+   it, so the battery can't take that room and keep it off.
 5. **It only turns back on what it turned off itself.** If you turn the load
    back on, or its program ends, the guard lets it go. A restart, switching
-   shedding off, or changing the settings brings back everything it shed.
+   shedding off, or changing the settings brings back everything it shed, even
+   a load you removed from the list. What it shed is saved before the load is
+   touched, so this holds after a crash too.
 
 | Per load | Pause or climate | Switch |
 |---|---|---|
@@ -311,11 +318,14 @@ How it decides:
 | Minimum off time | 10 min | 15 min |
 | Maximum off time | 30 min | 30 min |
 | Left alone after a forced restore or a failed shed | 15 min | 15 min |
+| Minimum on time, after it runs again | 10 min | 10 min |
+| At its maximum off time | Restore | Restore |
 | Cycle limit | 2 per hour, 6 per 24 h | 1 per 2 hours, 2 per 24 h |
 
 Start with **Shedding mode: Shadow**. The logbook then says "would shed …"
 and "would restore …" without touching anything, while the throttle stays
-active. Every shed, restore and "nothing to shed" fires `fuse_guard_action`
+active. Shadow keeps its own count of sheds, so it doesn't use up the cycle
+limits for when you switch to Active. Every shed, restore and "nothing to shed" fires `fuse_guard_action`
 with `shed_action` set, so you can send yourself a notification from an
 automation.
 

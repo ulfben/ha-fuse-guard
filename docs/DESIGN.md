@@ -424,21 +424,29 @@ A switched load has one method:
   restore set the mode it had before. The guard stores that mode with the shed
   record.
 
-Home Connect is a cloud service, so pauses can lag or fail. If the load still
-runs or draws its minimum after the shedding response time (default 30 s),
-the attempt is logged as failed and counts against its cycle limit. The load
-is then protected (not tried again) for its protection time, and the guard
-moves on to the next load. There is no fallback switch.
+Home Connect is a cloud service, so pauses can lag or fail. A shed has taken
+when the load's **own state** says so (paused, off, plug off), not when its
+power drops: a separate power sensor can lag, and whether the shed was enough
+is the meters' business. If the load still runs after the shedding response
+time (default 30 s), the attempt is logged as failed, counts against its cycle
+limit, and the load is protected for its protection time while the guard moves
+on to the next load. The record stays until the minimum off time: a pause that
+lands late is still the guard's, and is resumed like any other. There is no
+fallback switch.
 
 ### Trigger
 
 - A phase is **over** when it reads at or above threshold + minimum overload,
   the same test the throttle uses.
-- Shedding needs a **sustained** overload: every reading of the phase during
-  the last **shed delay** (default 60 s) was over. In the data above, this skips
-  all 17 short spikes (≤ 30 s) and catches all 8 sustained ones (≥ 150 s).
+- Shedding needs a **sustained** overload: the phase's newest reading was over
+  in every evaluation, and the newest reading was **taken** at least the
+  **shed delay** (default 60 s) after the first over one. One reading that is
+  never updated is not a sustained overload, however long it stays fresh. In
+  the data above, this skips all 17 short spikes (≤ 30 s) and catches all 8
+  sustained ones (≥ 150 s).
 - Only loads on the over phase, or 3-phase loads, are candidates. If two phases
-  are over, the worse one picks first.
+  are over, the worse one picks first; if it has nothing to shed, the next one
+  does.
 
 ### Order with the battery throttle
 
@@ -447,16 +455,18 @@ program should be interrupted only when it has to be. So a switched load is shed
 only when the phase is still over after the shed delay **and** the throttle has
 no relief left:
 
-- the adjustable load is inactive or its written value is 0; **or**
-- the guard cut it, a reading taken at least the response time after the
-  cut is still over, and its ceiling is already 0.
+- the adjustable load is inactive; **or**
+- its setpoint is 0, it no longer draws (under 100 W), and its last cut was at
+  least the shedding response time ago, so that cut has shown in the meters.
 
 When charging, the battery's relief (up to 8.7 A per phase at 6 kW) is used up
 in two or three cuts. It never takes 60 s, so in practice "battery first" adds no delay.
 
 While a switched load is shed, the throttle's recovery **reserves room** for
-it. Recovery uses headroom − (expected power ÷ V of the shed loads on that
-phase) instead of the full headroom. Otherwise the battery would take back the
+it. Recovery uses headroom − (expected power ÷ V + the restore margin, for each
+shed load on that phase) instead of the full headroom. The room stays reserved
+until the restored load runs again and the response time has passed, so the
+meters show its draw before the battery may take more. Otherwise the battery would take back the
 room the dishwasher needs, and the dishwasher would stay off until its maximum
 off time.
 
@@ -473,7 +483,8 @@ order. A load is eligible when:
 - it is drawing at least the **minimum draw** (default 500 W). The dishwasher
   between heating blocks draws 60–80 W, and cutting it then gains nothing;
 - it is on (switch) or running (pause indicator);
-- its cycle limit has room and it isn't protected after a forced restore.
+- its cycle limit has room, and it isn't protected: after a forced restore or
+  a failed shed (protection time), or after it ran again (minimum on time).
 
 Predicted relief = its measured power ÷ V (single-phase). After a shed, the next
 load is only considered once a phase reading taken at least the response
@@ -490,20 +501,45 @@ episode, with the reason for each load (e.g. "dishwasher idle (64 W)",
 | Minimum off | 10 min (plug cut: 15 min) | Per load; see Cycle limit. Shorter just moves the overload a few minutes |
 | Restore when | headroom on its phase ≥ expected power ÷ V + 0.5 A, held for 30 s | Expected power = what it drew just before the shed |
 | Maximum off | 30 min | Then restore anyway; see below |
-| Protected after forced restore | 15 min | Not shed again; the guard moves to the next load |
+| Protected after forced restore or failed shed | 15 min | Not shed again; the guard moves to the next load |
+| Minimum on | 10 min | After it runs again, restored by the guard or by someone else. Without it the washer could be paused again 80 s after a restore |
+| At maximum off | Restore | Per load: or keep it off, log "overdue" once, and wait for room |
 
-At maximum off the load goes back on even without room. A cooled-down wash or
-a stalled program is a real cost, and the fuse carried 23 A for 17 minutes. The
-forced restore is logged as a warning and can send a notification. The
-protection window and the cycle limit then stop the guard from cycling the
-same load.
+At maximum off the load goes back on even without room, unless it is set to
+stay off. A cooled-down wash or a stalled program is a real cost, and the fuse
+carried 23 A for 17 minutes. The protection window and the cycle limit then
+stop the guard from cycling the same load. Each load's maximum off time runs on
+its own clock.
 
 If several loads are off, the one off longest is restored first, one at a
-time, with the same post-response-time reading rule.
+time, with the same post-response-time reading rule: the room must show in a
+reading taken at least the response time after the last action, and hold for
+30 s by reading time. A load whose entities are unavailable is skipped, so it
+never holds up the others.
 
-**Ownership.** The guard restores only loads it shed, and records each shed
-(load, time, expected power, the HVAC mode to go back to) in its `Store`. It
-gives a load up without acting ("released" in the logbook) when:
+**Ownership.** The guard restores only loads it shed. Each shed record is a
+small state machine, kept in its `Store` through every stage:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Shedding: record saved, then the command
+    Shedding --> Off: load reports off/paused
+    Shedding --> Shedding: still running after 30 s, failed, protected
+    Shedding --> [*]: still running at minimum off
+    Off --> Restoring: room, maximum off, or bring everything back
+    Restoring --> Restoring: still off after 5 min, sent again
+    Restoring --> Restored: load runs again, minimum on time starts
+    Restored --> [*]: after the response time
+    Off --> [*]: someone else turned it on, or program ended
+```
+
+The record is written to disk **before** the shed command goes out, with how
+to undo it: method, entity, HVAC mode and name. So a crash right after a shed
+still restores it, and a load that is edited or removed from the config is
+still restored the way it went off. A restore is only done when the load runs
+again; until then the record stays, its room stays reserved, and the restore is
+sent again every 5 minutes. It gives a load up without acting ("released" in
+the logbook) when:
 - the load runs again after the shed had taken: someone turned the plug on,
   pressed resume or picked another HVAC mode;
 - the program ends or is cancelled (the run indicator is neither the run nor
@@ -512,11 +548,15 @@ gives a load up without acting ("released" in the logbook) when:
 A load whose entities are unavailable keeps its record and is restored once it
 is back.
 
-**Restarts and mode changes.** On start, every load still recorded as shed is
-restored immediately, before the startup hold: HA was down for an unknown time.
-Switching shedding to `off`/`shadow` or unloading the entry restores owned loads
-first. A reload (every options change) does too. A restore that fails keeps the
-record, so it is tried again. If HA dies while a load is off, it stays off. A Shelly gen1 plug can set
+**Restarts and mode changes.** On start, every load still recorded as off is
+restored, one per evaluation, before anything is shed: HA was down for an
+unknown time. A load whose program ended meanwhile, or that someone turned
+back on, is released instead. Unloading the entry (every options change
+reloads it) sends a restore for each load still off and keeps the records, so
+the next start checks each one runs. Switching shedding to `off` or `shadow`
+keeps the real records too, and keeps restoring them, in that mode, until each
+load runs again. A Home Connect button that was never pressed is `unknown`,
+which counts as available. If HA dies while a load is off, it stays off. A Shelly gen1 plug can set
 "auto on after N s" in its own web UI, set to the maximum off time, as a
 hardware fallback (it also applies to manual offs). The Home Connect pause
 and the LN35 soft stop have no such timer. A washer left paused, or an LN35 left
@@ -526,7 +566,8 @@ dishwasher already reports a missing run.
 ### Cycle limit
 
 Per load, in rolling windows. Every shed counts, including failed ones. When a
-load's limit is used up it is skipped and logged.
+load's limit is used up it is skipped and logged. Shadow sheds are counted in a
+separate shadow history, so a night in shadow doesn't use up the real limits.
 
 | Load | Limit | Minimum off |
 |---|---|---|
@@ -545,7 +586,8 @@ Shedding gets its own **Shedding mode** select (`off` / `shadow` / `active`,
 default `shadow`), separate from the throttle's mode. That way the battery stays
 Active while shedding is validated. In shadow the guard runs the full logic,
 including simulated off-times, and logs "would shed / would restore" without
-touching anything.
+touching anything. Shadow keeps its own state and history; the real records
+are never touched by it.
 
 ### Logging and entities
 
@@ -561,7 +603,7 @@ touching anything.
   and **time over with nothing to shed**. The last one measures what shedding
   can't fix (12-08, 12-09).
 - Diagnostics add the shed records and the per-load decisions.
-- The card lists shed loads with time left.
+- Not built yet: the card doesn't list shed loads.
 
 ### Structure
 
@@ -571,8 +613,9 @@ touching anything.
   can still give relief, shadow) and `ShedState` (shed records, shed times,
   protection, per-phase over-since). The main function is
   `decide_shed(settings, inputs, state) -> ShedDecision`, which returns at most
-  one action per evaluation: shed, restore, forced restore, failed, released
-  or nothing to shed.
+  one action per evaluation: shed, restore, forced restore, retry, failed,
+  released, overdue or nothing to shed. Each record has a `Stage`
+  (shedding, off, restoring, restored).
 - Over-since uses each phase's **newest** reading, not the highest fresh one:
   a 10 s spike seen by a meter that reports every 40 s would otherwise stay
   "over" for 40 s and defeat the shedding delay.
@@ -580,8 +623,9 @@ touching anything.
   recovery step take the headroom less that. Nothing else in it changes.
 - `shed_runtime.py` (the HA side) reads the loads, runs `decide_shed` after
   the throttle on the same phase snapshot, calls the services, and persists
-  its state with the guard's `Store`. Relief is "the throttle is active, its
-  load is active and it requests more than 0 W".
+  its state with the guard's `Store`: a real state and a shadow state. Relief is
+  "the throttle is active, its load is active, and it requests more than 0 W,
+  still draws over 100 W, or cut less than the response time ago".
 - `shed_flow.py`: the options-flow steps. Config: switched loads go in the
   same `loads` list with `kind: switched`, after the setpoint load, in
   shedding order. `kind` was already stored, so there is no migration. Fields:
@@ -593,18 +637,20 @@ touching anything.
   calls, restart, release), `test_shed_flow.py`, and `test_shed_replay.py`.
   The replay runs 2026-12-14 21:20–01:00 with each appliance's program
   advancing only while it runs. L3 time at or over 16.2 A drops from 28 min to
-  5 min 20 s: the 60 s delay of each of four overloads, plus spikes. The
-  dishwasher finishes 5 minutes later and the washer 35 minutes later. The
-  dishwasher's power is cut once.
+  6.5 min: the 60 s delay of each overload, spikes, and 3 minutes when the
+  washer had just come back (minimum on time) and the dishwasher was between
+  heating blocks. The washer is paused twice and finishes 26 minutes later;
+  the dishwasher's power is never cut.
 
 ### Open questions
 
 1. Order (decided 2026-12-18): pause and soft stop first, power cuts last.
    On L3 that means the washer, then the dishwasher; on L2, the LN35. If the
    washer moves to L1, the dishwasher is the only L3 candidate.
-2. At maximum off: restore anyway (built that way; awaiting confirmation).
+2. At maximum off: restore anyway by default; each load can be set to stay
+   off and wait for room instead.
 3. Notifications: none built in. Every action fires `fuse_guard_action` with
-   `shed_action` (`shed`, `restore`, `forced_restore`, `failed`,
-   `released`, `nothing`), `load`, `phase`, `current_a`, `power_w` and
+   `shed_action` (`shed`, `restore`, `forced_restore`, `retry`, `failed`,
+   `released`, `overdue`, `nothing`), `load`, `phase`, `current_a`, `power_w` and
    `message`, so a notification is an automation on that event.
 4. Not built yet: the dashboard card doesn't list shed loads yet.

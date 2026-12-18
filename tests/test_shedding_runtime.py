@@ -279,3 +279,118 @@ async def test_someone_turning_it_back_on_releases_it(
     await advance(hass, freezer, 10, l3=20)
     assert shed_events(events)[-1] == ("released", "Dishwasher")
     assert calls["switch.turn_on"] == []
+
+
+# Review of PR #1: nothing is ever left off.
+
+
+async def shed_washer(hass: HomeAssistant, freezer: FrozenDateTimeFactory, calls) -> None:
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert calls["button.press"][-1].data == {"entity_id": "button.washer_pause"}
+    set_loads(hass, washer=5, washer_state="pause")
+    await advance(hass, freezer, 10, l3=12)
+
+
+async def test_switching_off_keeps_a_washer_it_cannot_resume_yet(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, events = setup
+    await shed_washer(hass, freezer, calls)
+    hass.states.async_set("button.washer_resume", "unavailable")
+    await set_shed_mode(hass, "off")
+    await advance(hass, freezer, 60, l3=12)
+    assert len(calls["button.press"]) == 1  # nothing to press yet
+    assert "washer" in entry.runtime_data.shedding.state.shed
+    assert hass.states.get("sensor.house_washer_shedding").state == "shed"
+    hass.states.async_set("button.washer_resume", "unknown")  # back, never pressed
+    await advance(hass, freezer, 10, l3=12)
+    assert calls["button.press"][-1].data == {"entity_id": "button.washer_resume"}
+    set_loads(hass, washer=1900, washer_state="run")
+    await advance(hass, freezer, 40, l3=20)
+    assert "washer" not in entry.runtime_data.shedding.state.shed
+    assert ("restore", "Washer") in shed_events(events)
+
+
+async def test_a_resume_that_does_not_take_is_sent_again(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, events = setup
+    await shed_washer(hass, freezer, calls)
+    await advance(hass, freezer, 11 * 60, l3=6)
+    assert calls["button.press"][-1].data == {"entity_id": "button.washer_resume"}
+    await advance(hass, freezer, 5 * 60, l3=6)  # still paused
+    assert shed_events(events)[-1] == ("retry", "Washer")
+    assert len(calls["button.press"]) == 3
+
+
+async def test_a_restart_resumes_with_a_never_pressed_button(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, events = setup
+    await shed_washer(hass, freezer, calls)
+    assert hass.states.get("button.washer_resume").state == "unknown"
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert calls["button.press"][-1].data == {"entity_id": "button.washer_resume"}
+
+
+async def test_a_restart_after_the_program_ended_sends_nothing(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, events = setup
+    await shed_washer(hass, freezer, calls)
+    hass.states.async_set("button.washer_resume", "unavailable")  # HA stopping
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    set_loads(hass, washer=0, washer_state="finished")  # someone ended it meanwhile
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await advance(hass, freezer, 20, l3=6)
+    assert len(calls["button.press"]) == 1
+    assert shed_events(events)[-1] == ("released", "Washer")
+    assert entry.runtime_data.shedding.state.shed == {}
+
+
+async def test_the_record_is_saved_before_the_load_is_touched(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory, hass_storage
+) -> None:
+    entry, _, _ = setup
+    seen: list = []
+
+    async def pause(call) -> None:
+        stored = hass_storage[f"{DOMAIN}.{entry.entry_id}"]["data"]["shed_state"]["shed"]
+        seen.append(stored.get("washer"))
+
+    hass.services.async_register("button", "press", pause)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert seen and seen[0]["restore_entity"] == "button.washer_resume"
+
+
+async def test_a_removed_load_is_still_restored(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, _ = setup
+    set_loads(hass, washer=60)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    hass.states.async_set("switch.dishwasher", "off")
+    loads = [load for load in SHED_OPTIONS[CONF_LOADS] if load.get(CONF_LOAD_ID) != "dishwasher"]
+    hass.config_entries.async_update_entry(entry, options={**SHED_OPTIONS, CONF_LOADS: loads})
+    await hass.async_block_till_done()
+    await advance(hass, freezer, 10, l3=12)
+    assert [c.data for c in calls["switch.turn_on"]] == [{"entity_id": "switch.dishwasher"}]
+    assert entry.runtime_data.shedding.state.shed == {}
+
+
+async def test_shadow_sheds_do_not_use_up_real_limits(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, events = setup
+    set_loads(hass, washer=60)
+    await advance(hass, freezer, 120, l3=20)  # shadow: "would cut" the dishwasher
+    assert ("shed", "Dishwasher") in shed_events(events)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert [c.data for c in calls["switch.turn_off"]] == [{"entity_id": "switch.dishwasher"}]

@@ -47,6 +47,7 @@ from .const import (
     CONF_RESPONSE_S,
     CONF_SETPOINT_ENTITY,
     CONF_SETTLING_S,
+    CONF_SHED_RESPONSE_S,
     CONF_STARTUP_HOLD_S,
     CONF_STEP_W,
     CONF_TARGET_ENTITY,
@@ -105,6 +106,10 @@ def _number(state: State | None) -> float | None:
         return None
 
 
+# The throttled load still draws this much after a cut to 0: relief to come.
+_STILL_DRAWING_W = 100.0
+
+
 class FuseGuard:
     """Owns one guard: its subscriptions, its persisted state and its decisions."""
 
@@ -139,7 +144,9 @@ class FuseGuard:
         self._burst: asyncio.Task[None] | None = None
         self._active_check: Callable[[Any], bool] | None = None
         self._condition_entities: list[str] = []
-        self.shedding = Shedding(hass, self.options, self.phase_keys, self._record_shed_action)
+        self.shedding = Shedding(
+            hass, self.options, self.phase_keys, self._record_shed_action, self._save_now
+        )
 
     # Lifecycle
 
@@ -189,8 +196,8 @@ class FuseGuard:
         if self._burst is not None:
             self._burst.cancel()
             self._burst = None
-        # Bring back what we shed. If a service fails here (HA stopping), the
-        # record is kept and the next start restores it.
+        # Bring back what we shed. Every record is kept until the next start
+        # sees the load running again, or restores it then.
         async with self._lock:
             await self.shedding.restore_all()
         await self._store.async_save(self._stored())
@@ -398,12 +405,18 @@ class FuseGuard:
             self.decision = None
         else:
             await self._throttle(now, inputs)
-        # The throttle goes first: shedding only acts when it has nothing left.
+        # The throttle goes first: shedding only acts when it has nothing left,
+        # and its last cut has had time to show.
+        cut_ts = self.state.last_cut_ts
         relief = (
             self.mode == MODE_ACTIVE
             and self.decision is not None
             and inputs.active is True
-            and self.decision.requested_w > 0
+            and (
+                self.decision.requested_w > 0
+                or (inputs.actual_w or 0.0) > _STILL_DRAWING_W
+                or (cut_ts is not None and 0 <= now - cut_ts < self.options[CONF_SHED_RESPONSE_S])
+            )
         )
         await self.shedding.evaluate(now, self.phases, relief)
         shed = self.shedding.decision
@@ -411,7 +424,7 @@ class FuseGuard:
             self.stats.record_shed(
                 now,
                 shed.action is not None and shed.action.kind is ActionKind.SHED,
-                bool(self.shedding.state.shed),
+                self.shedding.anything_shed,
                 shed.nothing_to_shed,
             )
 
@@ -479,6 +492,8 @@ class FuseGuard:
 
     def _record_shed_action(self, action: ShedAction, mode: str) -> None:
         load = self.shedding.by_key.get(action.load) if action.load else None
+        record = self.shedding.state.shed.get(action.load) if action.load else None
+        name = load["name"] if load else (record.name if record else action.load)
         message = action.reason
         self.history.append(
             {
@@ -493,7 +508,7 @@ class FuseGuard:
             {
                 "mode": mode,
                 "shed_action": action.kind.value,
-                "load": load["name"] if load else None,
+                "load": name,
                 "phase": action.phase,
                 "current_a": action.current_a,
                 "power_w": action.power_w,
@@ -501,6 +516,10 @@ class FuseGuard:
             }
         )
         self._store.async_delay_save(self._stored, 1)
+
+    async def _save_now(self) -> None:
+        """Shed records go to disk before the load is touched."""
+        await self._store.async_save(self._stored())
 
     def _fire(self, data: dict[str, Any]) -> None:
         """Fire an action event tied to the status sensor (and so the device),

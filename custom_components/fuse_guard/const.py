@@ -57,6 +57,8 @@ CONF_PROTECT_MIN: Final = "protect_min"
 CONF_LIMIT_COUNT: Final = "limit_count"
 CONF_LIMIT_WINDOW_MIN: Final = "limit_window_min"
 CONF_LIMIT_DAY: Final = "limit_day"
+CONF_MIN_ON_MIN: Final = "min_on_min"
+CONF_KEEP_OFF: Final = "keep_off"
 
 DEFAULT_RUN_STATE: Final = "run"
 DEFAULT_PAUSED_STATE: Final = "pause"
@@ -67,6 +69,8 @@ DEFAULT_SHED_LOAD: Final = {
     CONF_MIN_OFF_MIN: 10,
     CONF_MAX_OFF_MIN: 30,
     CONF_PROTECT_MIN: 15,
+    CONF_MIN_ON_MIN: 10,
+    CONF_KEEP_OFF: False,
     CONF_LIMIT_COUNT: 2,
     CONF_LIMIT_WINDOW_MIN: 60,
     CONF_LIMIT_DAY: 6,

@@ -39,9 +39,24 @@ class ActionKind(StrEnum):
     SHED = "shed"
     RESTORE = "restore"
     FORCED_RESTORE = "forced_restore"  # restored at the maximum off time
-    FAILED = "failed"  # shed, but the load kept drawing
+    RETRY = "retry"  # a restore that hasn't shown yet, sent again
+    FAILED = "failed"  # shed, but the load kept running
     RELEASED = "released"  # someone else turned it back on, or the program ended
+    OVERDUE = "overdue"  # past its maximum off time, kept off: no room
     NOTHING = "nothing"  # sustained overload, nothing eligible to shed
+
+
+class Stage(StrEnum):
+    """Where a shed load is. The record is kept through every stage, so the
+    guard always knows what it still has to bring back."""
+
+    SHEDDING = "shedding"  # command sent; waiting for the load to report off
+    OFF = "off"  # the load reports off or paused
+    RESTORING = "restoring"  # restore sent; waiting for the load to run again
+    RESTORED = "restored"  # running again; room kept until the meters show it
+
+
+RESTORE_RETRY_S = 300.0  # a restore that hasn't shown is sent again this often
 
 
 @dataclass(frozen=True)
@@ -52,10 +67,12 @@ class ShedLoadSettings:
     min_draw_w: float
     min_off_s: float
     max_off_s: float
-    protect_s: float
+    protect_s: float  # after a forced restore or a failed shed
     limit_count: int  # sheds allowed per limit_window_s
     limit_window_s: float
     limit_day: int  # sheds allowed per 24 h
+    min_on_s: float = 600.0  # not shed again this soon after it runs again
+    keep_off: bool = False  # at the maximum off time: keep it off until there's room
 
 
 @dataclass(frozen=True)
@@ -83,13 +100,24 @@ class LoadSnapshot:
 
 @dataclass(frozen=True)
 class ShedRecord:
-    """A load the guard has shed (persisted: the guard must restore it)."""
+    """A load the guard has shed (persisted: the guard must restore it).
+
+    The runtime fills in how to restore it (method, entity, value, name)
+    before it sends the shed, so a load that is edited or removed meanwhile
+    still comes back the way it went off."""
 
     since: float
     expected_w: float  # what it drew just before the shed
+    stage: Stage = Stage.SHEDDING
+    stage_ts: float | None = None  # when it entered the stage, or the last restore sent
+    failed: bool = False  # reported failed; still watched for a late pause
+    forced: bool = False  # restored at the maximum off time
+    overdue: bool = False  # reported past its maximum off time
+    room_since: float | None = None  # reading time the room to restore it appeared
     restore_value: str | None = None  # e.g. the HVAC mode to go back to
-    confirmed: bool = False  # its power dropped after the shed
-    room_since: float | None = None  # when the room to restore it appeared
+    method: str | None = None
+    restore_entity: str | None = None
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,11 +126,16 @@ class ShedInputs:
     phases: dict[str, PhaseSample]
     loads: dict[str, LoadSnapshot]
     # The throttle can still give relief: its load is active, the throttle is
-    # writing (mode active) and its setpoint is above 0.
+    # writing (mode active), and its setpoint is above 0 or its last cut hasn't
+    # shown yet.
     throttle_relief: bool
     # Shadow: nothing is switched. Shed loads are assumed off, and their
     # expected power is taken off the phases so the decision plays out as if.
     simulate: bool = False
+    # Bring back everything (startup, shedding switched off): no sheds, and
+    # every load still off is restored now, one per evaluation.
+    restore_all: bool = False
+    restore_reason: str = "shedding stopped"
 
 
 @dataclass(frozen=True)
@@ -110,7 +143,7 @@ class ShedState:
     shed: dict[str, ShedRecord] = field(default_factory=dict)
     history: dict[str, tuple[float, ...]] = field(default_factory=dict)  # shed times
     protected_until: dict[str, float] = field(default_factory=dict)
-    over_since: dict[str, float] = field(default_factory=dict)  # per phase
+    over_since: dict[str, float] = field(default_factory=dict)  # per phase, reading time
     reported: frozenset[str] = frozenset()  # phases with "nothing to shed" logged
     last_action_ts: float | None = None
 
@@ -134,225 +167,33 @@ class ShedDecision:
     nothing_to_shed: bool  # a sustained overload with nothing eligible
 
 
-def _phase_now(sample: PhaseSample | None) -> float | None:
-    """The most recent reading. A spike from a slow meter stays the highest
-    fresh reading for up to its freshness window; the newest one doesn't."""
-    return sample.newest if sample is not None else None
-
-
-def reserved_amps(s: ShedSettings, state: ShedState) -> dict[str, float]:
-    """Expected amps per phase of every load currently shed."""
-    relief: dict[str, float] = {}
-    by_key = {load.key: load for load in s.loads}
-    for key, record in state.shed.items():
-        load = by_key.get(key)
-        if load is None:
-            continue
-        for phase in load.phases:
-            relief[phase] = relief.get(phase, 0.0) + s.amps(load, record.expected_w)
-    return relief
-
-
-def _shed_times(state: ShedState, key: str, now: float) -> tuple[float, ...]:
-    return tuple(t for t in state.history.get(key, ()) if now - t < DAY_S)
-
-
-def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) -> ShedDecision:
-    """Return at most one action, the new state and each load's status."""
-    s, i, now = settings, inputs, inputs.now
-    by_key = {load.key: load for load in s.loads}
-    # Forget records and history of loads that were removed from the config.
-    shed = {k: r for k, r in state.shed.items() if k in by_key}
-    history = {k: _shed_times(state, k, now) for k in by_key}
-    protected = {k: t for k, t in state.protected_until.items() if k in by_key and t > now}
-    state = replace(state, shed=shed, history=history, protected_until=protected)
-
-    relief = reserved_amps(s, state)
-    # Phase currents the decision works with. In shadow the shed loads are
-    # still running, so their expected power comes off.
-    current: dict[str, float | None] = {}
-    for phase, sample in i.phases.items():
-        value = _phase_now(sample)
-        if value is not None and i.simulate:
-            value -= relief.get(phase, 0.0)
-        current[phase] = value
-
-    limit_a = s.threshold_a + s.min_over_a
-    over = {
-        p: v is not None and round(v - s.threshold_a, 2) >= s.min_over_a for p, v in current.items()
-    }
-    over_since = {p: state.over_since.get(p, now) for p, is_over in over.items() if is_over}
-    reported = frozenset(p for p in state.reported if over.get(p))
-    state = replace(state, over_since=over_since, reported=reported)
-    settled = state.last_action_ts is None or now - state.last_action_ts >= s.response_s
-
-    action: ShedAction | None = None
-
-    def act(kind: ActionKind, key: str | None, reason: str, **extra) -> None:
-        nonlocal action, state
-        action = ShedAction(kind, key, reason, **extra)
-        if kind is not ActionKind.NOTHING:
-            state = replace(state, last_action_ts=now)
-
-    # 1. Follow up on what we shed: did it work, did someone take it back?
-    for key, record in list(state.shed.items()):
-        if action is not None:
-            break
-        snap = i.loads.get(key)
-        load = by_key[key]
-        if snap is None or snap.running is None:
-            continue  # unavailable: keep the record, restore once it's back
-        if snap.running is Running.GONE:
-            state = replace(state, shed={k: r for k, r in state.shed.items() if k != key})
-            act(ActionKind.RELEASED, key, f"release {load.name}: program ended")
-            break
-        if i.simulate:
-            if not record.confirmed:
-                state = _set_record(state, key, replace(record, confirmed=True))
-            continue
-        if not record.confirmed:
-            if now - record.since < s.response_s:
-                continue
-            drawing = snap.power_w is not None and snap.power_w >= load.min_draw_w
-            if drawing or snap.running is Running.RUNNING:
-                # Don't try it again straight away; move on to the next load.
-                state = replace(
-                    state,
-                    shed={k: r for k, r in state.shed.items() if k != key},
-                    protected_until={**state.protected_until, key: now + load.protect_s},
-                )
-                act(
-                    ActionKind.FAILED,
-                    key,
-                    f"{load.name} still drawing {int(snap.power_w or 0)} W after the shed",
-                    power_w=snap.power_w,
-                )
-                break
-            state = _set_record(state, key, replace(record, confirmed=True))
-        elif snap.running is Running.RUNNING:
-            state = replace(state, shed={k: r for k, r in state.shed.items() if k != key})
-            act(ActionKind.RELEASED, key, f"release {load.name}: turned back on by someone else")
-            break
-
-    # 2. Restore: the load off longest first, once the last action has shown.
-    if action is None and settled and state.shed:
-        key = min(state.shed, key=lambda k: state.shed[k].since)
-        record, load = state.shed[key], by_key[key]
-        snap = i.loads.get(key)
-        off_s = now - record.since
-        available = snap is not None and snap.running is not None
-        need_a = s.amps(load, record.expected_w) + s.restore_margin_a
-        # Room on its phases, with itself still off (in shadow: taken off).
-        rooms = [s.threshold_a - v for p in load.phases if (v := current.get(p)) is not None]
-        has_room = len(rooms) == len(load.phases) and min(rooms) >= need_a
-        room_since = (record.room_since or now) if has_room else None
-        if room_since != record.room_since:
-            state = _set_record(state, key, replace(record, room_since=room_since))
-        if not available:
-            pass
-        elif off_s >= load.max_off_s:
-            state = replace(
-                state,
-                shed={k: r for k, r in state.shed.items() if k != key},
-                protected_until={**state.protected_until, key: now + load.protect_s},
-            )
-            act(
-                ActionKind.FORCED_RESTORE,
-                key,
-                f"restore {load.name}: off for {int(off_s // 60)} min (maximum)",
-            )
-        elif (
-            off_s >= load.min_off_s
-            and room_since is not None
-            and (now - room_since >= s.restore_hold_s)
-        ):
-            state = replace(state, shed={k: r for k, r in state.shed.items() if k != key})
-            act(
-                ActionKind.RESTORE,
-                key,
-                f"restore {load.name}: room for {need_a - s.restore_margin_a:.1f} A",
-            )
-
-    # 3. Shed: a sustained overload the throttle can't fix.
-    nothing = False
-    if action is None:
-        due = [
-            p
-            for p, since in state.over_since.items()
-            if now - since >= s.shed_delay_s
-            # After a shed, the next one needs a reading taken after it showed.
-            and (
-                state.last_action_ts is None
-                or i.simulate
-                or (
-                    (sample := i.phases.get(p)) is not None
-                    and (after := sample.max_since(state.last_action_ts + s.response_s)) is not None
-                    and after >= limit_a
-                )
-            )
-        ]
-        due.sort(key=lambda p: current.get(p) or 0.0, reverse=True)
-        if due and settled and not i.throttle_relief:
-            phase = due[0]
-            key = next(
-                (
-                    load.key
-                    for load in s.loads
-                    if phase in load.phases
-                    and _eligibility(load, i.loads.get(load.key), state, now)[0] is LoadStatus.READY
-                ),
-                None,
-            )
-            if key is not None:
-                load, snap = by_key[key], i.loads[key]
-                power = snap.power_w or 0.0
-                state = replace(
-                    state,
-                    shed={**state.shed, key: ShedRecord(since=now, expected_w=power)},
-                    history={**state.history, key: (*state.history.get(key, ()), now)},
-                )
-                act(
-                    ActionKind.SHED,
-                    key,
-                    f"shed {load.name}: {phase.upper()} {current[phase]:.1f} A for "
-                    f"{int(now - state.over_since[phase])} s, "
-                    f"-{s.amps(load, power):.1f} A expected",
-                    phase=phase,
-                    current_a=current[phase],
-                    power_w=power,
-                )
-            else:
-                nothing = True
-                if phase not in state.reported:
-                    state = replace(state, reported=state.reported | {phase})
-                    reasons = [
-                        f"{load.name}: {_eligibility(load, i.loads.get(load.key), state, now)[1]}"
-                        for load in s.loads
-                        if phase in load.phases
-                    ]
-                    act(
-                        ActionKind.NOTHING,
-                        None,
-                        f"{phase.upper()} {current[phase]:.1f} A for "
-                        f"{int(now - state.over_since[phase])} s, nothing to shed"
-                        + (f" ({'; '.join(reasons)})" if reasons else ""),
-                        phase=phase,
-                        current_a=current[phase],
-                    )
-
-    return _finish(s, i, state, action, nothing)
+# Restore commands go out for loads in these stages.
+OFF_STAGES = (Stage.SHEDDING, Stage.OFF)
 
 
 def _set_record(state: ShedState, key: str, record: ShedRecord) -> ShedState:
     return replace(state, shed={**state.shed, key: record})
 
 
+def _drop(state: ShedState, key: str) -> ShedState:
+    return replace(state, shed={k: r for k, r in state.shed.items() if k != key})
+
+
+def _protect(state: ShedState, key: str, until: float) -> ShedState:
+    until = max(until, state.protected_until.get(key, 0.0))
+    return replace(state, protected_until={**state.protected_until, key: until})
+
+
 def _eligibility(
     load: ShedLoadSettings, snap: LoadSnapshot | None, state: ShedState, now: float
 ) -> tuple[LoadStatus, str]:
     """Whether a load could be shed now, and why not."""
-    if load.key in state.shed:
-        record = state.shed[load.key]
+    record = state.shed.get(load.key)
+    if record is not None and record.stage is not Stage.RESTORED:
+        if record.stage is Stage.RESTORING:
+            return LoadStatus.SHED, "being restored"
+        if record.failed:
+            return LoadStatus.SHED, "shed didn't take; watching for a late pause"
         return LoadStatus.SHED, f"off for {int((now - record.since) // 60)} min"
     if snap is not None and not snap.enabled:
         return LoadStatus.DISABLED, "shedding disabled"
@@ -386,3 +227,331 @@ def _finish(
     status = {load.key: _eligibility(load, i.loads.get(load.key), state, i.now) for load in s.loads}
     reserved = {} if i.simulate else reserved_amps(s, state)
     return ShedDecision(action, state, status, reserved, nothing)
+
+
+def _newest(sample: PhaseSample | None) -> tuple[float | None, float | None]:
+    """The most recent reading of a phase and when it was taken."""
+    if sample is None:
+        return None, None
+    if sample.readings:
+        value, ts = max(sample.readings, key=lambda r: (r[1], r[0]))
+        return value, ts
+    return sample.current, sample.timestamp
+
+
+def reserved_amps(s: ShedSettings, state: ShedState) -> dict[str, float]:
+    """Room per phase to keep free for loads we shed, plus the restore margin.
+
+    Kept until a restored load has had time to show in the meters, so the
+    throttle can't take that room in between."""
+    relief: dict[str, float] = {}
+    by_key = {load.key: load for load in s.loads}
+    for key, record in state.shed.items():
+        load = by_key.get(key)
+        if load is None or (record.stage is Stage.SHEDDING and record.failed):
+            continue
+        for phase in load.phases:
+            amps = s.amps(load, record.expected_w) + s.restore_margin_a
+            relief[phase] = relief.get(phase, 0.0) + amps
+    return relief
+
+
+def _shed_times(state: ShedState, key: str, now: float) -> tuple[float, ...]:
+    return tuple(t for t in state.history.get(key, ()) if now - t < DAY_S)
+
+
+def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) -> ShedDecision:
+    """Return at most one action, the new state and each load's status."""
+    s, i, now = settings, inputs, inputs.now
+    by_key = {load.key: load for load in s.loads}
+    # Records of loads no longer configured stay: the runtime restores them
+    # from what the record says. Their history goes.
+    history = {k: _shed_times(state, k, now) for k in by_key}
+    protected = {k: t for k, t in state.protected_until.items() if k in by_key and t > now}
+    state = replace(state, history=history, protected_until=protected)
+
+    # Phase currents the decision works with. In shadow the shed loads are
+    # still running, so their expected power comes off.
+    sim_relief: dict[str, float] = {}
+    if i.simulate:
+        for key, record in state.shed.items():
+            if (load := by_key.get(key)) is not None and record.stage in OFF_STAGES:
+                for phase in load.phases:
+                    sim_relief[phase] = sim_relief.get(phase, 0.0) + s.amps(load, record.expected_w)
+    current: dict[str, float | None] = {}
+    reading_ts: dict[str, float | None] = {}
+    for phase, sample in i.phases.items():
+        value, ts = _newest(sample)
+        if value is not None:
+            value -= sim_relief.get(phase, 0.0)
+        current[phase], reading_ts[phase] = value, ts
+
+    limit_a = s.threshold_a + s.min_over_a
+    over = {
+        p: v is not None and round(v - s.threshold_a, 2) >= s.min_over_a for p, v in current.items()
+    }
+    # When the overload started, by reading time: a lasting overload needs a
+    # reading at least the shedding delay after the first one, not one
+    # reading that is never updated.
+    over_since = {
+        p: state.over_since.get(p, reading_ts[p] or now) for p, is_over in over.items() if is_over
+    }
+    reported = frozenset(p for p in state.reported if over.get(p))
+    state = replace(state, over_since=over_since, reported=reported)
+    settled = state.last_action_ts is None or now - state.last_action_ts >= s.response_s
+
+    def fresh_after(phases: tuple[str, ...], ts: float | None) -> bool:
+        """Every phase has a reading taken at or after ts."""
+        return ts is None or all((reading_ts.get(p) or 0.0) >= ts for p in phases)
+
+    action: ShedAction | None = None
+
+    def act(kind: ActionKind, key: str | None, reason: str, **extra) -> None:
+        nonlocal action, state
+        action = ShedAction(kind, key, reason, **extra)
+        if kind not in (ActionKind.NOTHING, ActionKind.OVERDUE):
+            state = replace(state, last_action_ts=now)
+
+    def restoring(key: str, record: ShedRecord, **changes) -> None:
+        """Move a record to RESTORING (in shadow: straight back on)."""
+        nonlocal state
+        load = by_key[key]
+        if i.simulate:
+            after = now + (load.protect_s if changes.get("forced") else load.min_on_s)
+            state = _protect(_drop(state, key), key, after)
+        else:
+            state = _set_record(
+                state,
+                key,
+                replace(record, stage=Stage.RESTORING, stage_ts=now, room_since=None, **changes),
+            )
+
+    records = sorted(
+        ((k, r) for k, r in state.shed.items() if k in by_key), key=lambda kr: kr[1].since
+    )
+
+    # 1. Follow up on what we shed and restored: did it take, did someone
+    #    take it back, is a restore overdue?
+    for key, record in records:
+        if action is not None:
+            break
+        snap, load = i.loads.get(key), by_key[key]
+        if record.stage is Stage.RESTORED:
+            if record.stage_ts is None or now - record.stage_ts >= s.response_s:
+                state = _drop(state, key)
+            continue
+        if snap is None or snap.running is None:
+            continue  # unavailable: keep the record, act once it's back
+        if snap.running is Running.GONE:
+            state = _drop(state, key)
+            act(ActionKind.RELEASED, key, f"release {load.name}: program ended")
+            break
+        if i.simulate:
+            if record.stage is Stage.SHEDDING:
+                state = _set_record(state, key, replace(record, stage=Stage.OFF, stage_ts=now))
+            continue
+        stopped = snap.running is Running.STOPPED
+        if record.stage is Stage.SHEDDING:
+            if stopped:
+                # Taken. Its power reading may lag; the meters decide whether
+                # it was enough, not this.
+                record = replace(record, stage=Stage.OFF, stage_ts=now, failed=False)
+                state = _set_record(state, key, record)
+            elif not record.failed and now - record.since >= s.response_s:
+                state = _protect(
+                    _set_record(state, key, replace(record, failed=True)),
+                    key,
+                    now + load.protect_s,
+                )
+                act(
+                    ActionKind.FAILED,
+                    key,
+                    f"{load.name} still running {s.response_s:.0f} s after the shed",
+                    power_w=snap.power_w,
+                )
+            elif record.failed and now - record.since >= max(load.min_off_s, s.response_s):
+                state = _drop(state, key)  # the pause never came
+        elif record.stage is Stage.OFF:
+            if not stopped:
+                state = _protect(_drop(state, key), key, now + load.min_on_s)
+                act(
+                    ActionKind.RELEASED,
+                    key,
+                    f"release {load.name}: turned back on by someone else",
+                )
+        elif record.stage is Stage.RESTORING:
+            if not stopped:
+                after = now + (load.protect_s if record.forced else load.min_on_s)
+                state = _protect(
+                    _set_record(state, key, replace(record, stage=Stage.RESTORED, stage_ts=now)),
+                    key,
+                    after,
+                )
+            elif record.stage_ts is None or now - record.stage_ts >= RESTORE_RETRY_S:
+                restoring(key, record)
+                act(ActionKind.RETRY, key, f"restore {load.name} again: still off")
+
+    # 2. Restore.
+    if action is not None:
+        pass
+    elif i.restore_all:
+        for key, record in sorted(state.shed.items(), key=lambda kr: kr[1].since):
+            snap = i.loads.get(key)
+            if key not in by_key or record.stage is not Stage.OFF:
+                continue
+            if snap is None or snap.running is None:
+                continue
+            restoring(key, record)
+            act(ActionKind.RESTORE, key, f"restore {by_key[key].name}: {i.restore_reason}")
+            break
+    else:
+        # Rooms count what is already on its way back.
+        pending: dict[str, float] = {}
+        for key, record in state.shed.items():
+            if (load := by_key.get(key)) is not None and record.stage in (
+                Stage.RESTORING,
+                Stage.RESTORED,
+            ):
+                for phase in load.phases:
+                    pending[phase] = pending.get(phase, 0.0) + s.amps(load, record.expected_w)
+        candidates = [
+            (k, r)
+            for k, r in sorted(state.shed.items(), key=lambda kr: kr[1].since)
+            if k in by_key
+            and r.stage is Stage.OFF
+            and (snap := i.loads.get(k)) is not None
+            and snap.running is not None
+        ]
+        # Track the room of every load that is off, each on its own phases.
+        for key, record in candidates:
+            load = by_key[key]
+            need_a = s.amps(load, record.expected_w) + s.restore_margin_a
+            rooms = [
+                s.threshold_a - v - pending.get(p, 0.0)
+                for p in load.phases
+                if (v := current.get(p)) is not None
+            ]
+            has_room = len(rooms) == len(load.phases) and min(rooms) >= need_a
+            newest = min((reading_ts.get(p) or now) for p in load.phases)
+            room_since = (record.room_since or newest) if has_room else None
+            if room_since != record.room_since:
+                state = _set_record(state, key, replace(record, room_since=room_since))
+        candidates = [(k, state.shed[k]) for k, _ in candidates]
+        # Past the maximum off time first, each load on its own clock.
+        for key, record in candidates:
+            load = by_key[key]
+            off_s = now - record.since
+            if off_s < load.max_off_s or not settled:
+                continue
+            if not load.keep_off:
+                restoring(key, record, forced=True)
+                act(
+                    ActionKind.FORCED_RESTORE,
+                    key,
+                    f"restore {load.name}: off for {int(off_s // 60)} min (maximum)",
+                )
+                break
+            if not record.overdue:
+                state = _set_record(state, key, replace(record, overdue=True))
+                act(
+                    ActionKind.OVERDUE,
+                    key,
+                    f"{load.name} off for {int(off_s // 60)} min (maximum): "
+                    "kept off, no room to restore it",
+                )
+                break
+        if action is None and settled:
+            for key, record in candidates:
+                load = by_key[key]
+                newest = min((reading_ts.get(p) or 0.0) for p in load.phases)
+                if (
+                    now - record.since >= load.min_off_s
+                    and record.room_since is not None
+                    and newest - record.room_since >= s.restore_hold_s
+                    and fresh_after(
+                        load.phases,
+                        None
+                        if state.last_action_ts is None
+                        else state.last_action_ts + s.response_s,
+                    )
+                ):
+                    need_a = s.amps(load, record.expected_w)
+                    restoring(key, record)
+                    act(ActionKind.RESTORE, key, f"restore {load.name}: room for {need_a:.1f} A")
+                    break
+
+    # 3. Shed: a sustained overload the throttle can't fix.
+    nothing = False
+    if action is None and not i.restore_all:
+        due = [
+            p
+            for p, since in state.over_since.items()
+            if (reading_ts.get(p) or 0.0) - since >= s.shed_delay_s
+            # After an action, the next shed needs a reading taken after it showed.
+            and (
+                state.last_action_ts is None
+                or i.simulate
+                or (
+                    (sample := i.phases.get(p)) is not None
+                    and (after := sample.max_since(state.last_action_ts + s.response_s)) is not None
+                    and after >= limit_a
+                )
+            )
+        ]
+        due.sort(key=lambda p: current.get(p) or 0.0, reverse=True)
+        if due and settled and not i.throttle_relief:
+            # The worst phase first; if nothing there can go, the next one.
+            found = next(
+                (
+                    (phase, load.key)
+                    for phase in due
+                    for load in s.loads
+                    if phase in load.phases
+                    and _eligibility(load, i.loads.get(load.key), state, now)[0] is LoadStatus.READY
+                ),
+                None,
+            )
+            if found is not None:
+                phase, key = found
+                load, snap = by_key[key], i.loads[key]
+                power = snap.power_w or 0.0
+                stage = Stage.OFF if i.simulate else Stage.SHEDDING
+                state = replace(
+                    state,
+                    shed={
+                        **state.shed,
+                        key: ShedRecord(since=now, expected_w=power, stage=stage, stage_ts=now),
+                    },
+                    history={**state.history, key: (*state.history.get(key, ()), now)},
+                )
+                act(
+                    ActionKind.SHED,
+                    key,
+                    f"shed {load.name}: {phase.upper()} {current[phase]:.1f} A for "
+                    f"{int(now - state.over_since[phase])} s, "
+                    f"-{s.amps(load, power):.1f} A expected",
+                    phase=phase,
+                    current_a=current[phase],
+                    power_w=power,
+                )
+            else:
+                nothing = True
+                phase = next((p for p in due if p not in state.reported), None)
+                if phase is not None:
+                    state = replace(state, reported=state.reported | {phase})
+                    reasons = [
+                        f"{load.name}: {_eligibility(load, i.loads.get(load.key), state, now)[1]}"
+                        for load in s.loads
+                        if phase in load.phases
+                    ]
+                    act(
+                        ActionKind.NOTHING,
+                        None,
+                        f"{phase.upper()} {current[phase]:.1f} A for "
+                        f"{int(now - state.over_since[phase])} s, nothing to shed"
+                        + (f" ({'; '.join(reasons)})" if reasons else ""),
+                        phase=phase,
+                        current_a=current[phase],
+                    )
+
+    return _finish(s, i, state, action, nothing)
