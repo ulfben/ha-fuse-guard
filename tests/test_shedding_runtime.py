@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 
 import pytest
@@ -669,3 +670,146 @@ async def test_removing_a_load_keeps_its_record_for_a_late_pause(
     set_loads(hass, washer=5, washer_state="pause")
     await advance(hass, freezer, 20, l3=20)
     assert calls["button.press"][-1].data == {"entity_id": "button.washer_resume"}
+
+
+async def test_a_record_from_the_first_version_is_still_restored(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A load left off by the first build (record without method/entities) must
+    come back; the config still says how to restore it."""
+    set_phases(hass, 3, 3, 3, other_l3=3)
+    set_loads(hass, washer=60, dishwasher=0, dishwasher_switch="off")
+    hass.states.async_set(SETPOINT, "6000", {"unit_of_measurement": "W", "max": 10000})
+    hass.states.async_set(EMS_MODE, "0")
+    hass.states.async_set(COMMAND, "204")
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="House", unique_id=SETPOINT, data={}, options=SHED_OPTIONS
+    )
+    entry.add_to_hass(hass)
+    now = dt_util.utcnow().timestamp()
+    await seed(
+        hass,
+        entry,
+        {
+            "mode": "active",
+            "shed_mode": "active",
+            "shed_state": {
+                "shed": {
+                    "dishwasher": {
+                        "since": now - 60,
+                        "expected_w": 1900,
+                        "confirmed": True,
+                    }
+                },
+                "history": {"dishwasher": [now - 60]},
+                "protected_until": {},
+                "last_action_ts": None,
+            },
+            "shed_shadow_state": {},
+        },
+    )
+    # The plug is offline at startup, so the restore waits for it.
+    hass.states.async_set("switch.dishwasher", "unavailable")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    calls = {"switch.turn_on": async_mock_service(hass, "switch", "turn_on")}
+    set_loads(hass, washer=60, dishwasher=0, dishwasher_switch="off")
+    await advance(hass, freezer, 10, l3=3)
+    assert [c.data for c in calls["switch.turn_on"]] == [{"entity_id": "switch.dishwasher"}]
+    assert entry.runtime_data.shedding.state.shed["dishwasher"].stage is Stage.RESTORING
+
+
+async def test_an_unwatchable_removed_record_is_released_once(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A record with no entities and no config can never be restored: say so
+    once and stop reserving its room."""
+    set_phases(hass, 3, 3, 3, other_l3=3)
+    set_loads(hass)
+    hass.states.async_set(SETPOINT, "6000", {"unit_of_measurement": "W", "max": 10000})
+    hass.states.async_set(EMS_MODE, "0")
+    hass.states.async_set(COMMAND, "204")
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="House", unique_id=SETPOINT, data={}, options=SHED_OPTIONS
+    )
+    entry.add_to_hass(hass)
+    now = dt_util.utcnow().timestamp()
+    await seed(
+        hass,
+        entry,
+        {
+            "mode": "active",
+            "shed_mode": "active",
+            "shed_state": {
+                "shed": {
+                    "gone": {
+                        "since": now - 60,
+                        "expected_w": 1900,
+                        "confirmed": True,
+                    }
+                },
+                "history": {"gone": [now - 60]},
+                "protected_until": {},
+                "last_action_ts": None,
+            },
+            "shed_shadow_state": {},
+        },
+    )
+    caplog.set_level(logging.WARNING, logger="custom_components.fuse_guard.shed_runtime")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.shedding.state.shed == {}
+    await advance(hass, freezer, 60, l3=3)
+    assert sum("no saved entities" in record.message for record in caplog.records) == 1
+
+
+async def test_a_climate_record_with_no_saved_mode_is_left_for_a_person(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    set_phases(hass, 3, 3, 3, other_l3=3)
+    set_loads(hass, washer=60, dishwasher=60, ln35=0, ln35_mode="off")
+    hass.states.async_set(SETPOINT, "6000", {"unit_of_measurement": "W", "max": 10000})
+    hass.states.async_set(EMS_MODE, "0")
+    hass.states.async_set(COMMAND, "204")
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="House", unique_id=SETPOINT, data={}, options=SHED_OPTIONS
+    )
+    entry.add_to_hass(hass)
+    now = dt_util.utcnow().timestamp()
+    await seed(
+        hass,
+        entry,
+        {
+            "mode": "active",
+            "shed_mode": "active",
+            "shed_state": {
+                "shed": {
+                    "ln35": {
+                        "since": now - 20 * 60,
+                        "expected_w": 900,
+                        "stage": "off",
+                        "stage_ts": now - 20 * 60,
+                        "off_since": now - 20 * 60,
+                        "method": METHOD_CLIMATE,
+                        "restore_entity": "climate.ln35",
+                        "control_entity": "climate.ln35",
+                        "name": "LN35",
+                        "phases": ["l2"],
+                    }
+                },
+                "history": {"ln35": [now - 20 * 60]},
+                "protected_until": {},
+                "last_action_ts": None,
+            },
+            "shed_shadow_state": {},
+        },
+    )
+    calls = {"climate.set_hvac_mode": async_mock_service(hass, "climate", "set_hvac_mode")}
+    caplog.set_level(logging.WARNING, logger="custom_components.fuse_guard.shed_runtime")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await advance(hass, freezer, 60, l2=3)
+    record = entry.runtime_data.shedding.state.shed["ln35"]
+    assert record.stage is Stage.OFF
+    assert calls["climate.set_hvac_mode"] == []
+    assert sum("No safe way to restore" in item.message for item in caplog.records) == 1
