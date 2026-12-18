@@ -647,3 +647,25 @@ async def test_an_edited_load_keeps_the_phase_it_was_shed_on(hass: HomeAssistant
     assert calls["switch.turn_on"] == []
     assert "dishwasher" in shedding.state.shed
     assert shedding.reserved_a() == {"l3": 1900 / 230 + 0.5}
+
+
+async def test_removing_a_load_keeps_its_record_for_a_late_pause(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, _ = setup
+    set_loads(hass, washer=1900, dishwasher=60)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert calls["button.press"][-1].data == {"entity_id": "button.washer_pause"}
+    # The pause has not taken yet: it is a failed shed, still watched.
+    await advance(hass, freezer, 30, l3=20)
+    assert entry.runtime_data.shedding.state.shed["washer"].failed
+    loads = [load for load in SHED_OPTIONS[CONF_LOADS] if load.get(CONF_LOAD_ID) != "washer"]
+    hass.config_entries.async_update_entry(entry, options={**SHED_OPTIONS, CONF_LOADS: loads})
+    await hass.async_block_till_done()
+    await advance(hass, freezer, 10, l3=20)
+    assert "washer" in entry.runtime_data.shedding.state.shed
+    # The cloud gets there 51 s after the command: the record is still ours.
+    set_loads(hass, washer=5, washer_state="pause")
+    await advance(hass, freezer, 20, l3=20)
+    assert calls["button.press"][-1].data == {"entity_id": "button.washer_resume"}

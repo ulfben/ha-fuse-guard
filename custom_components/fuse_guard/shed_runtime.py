@@ -374,13 +374,14 @@ class Shedding:
                 name=record.name or key,
                 phases=record.phases or self._phase_keys,
                 min_draw_w=0.0,
-                min_off_s=0.0,
-                max_off_s=0.0,
-                protect_s=0.0,
+                min_off_s=record.min_off_s or 0.0,
+                max_off_s=record.max_off_s or 0.0,
+                protect_s=record.protect_s or 0.0,
                 limit_count=0,
                 limit_window_s=0.0,
                 limit_day=0,
-                min_on_s=0.0,
+                min_on_s=record.min_on_s or 0.0,
+                keep_off=bool(record.keep_off),
                 removed=True,
             )
             for key, record in state.shed.items()
