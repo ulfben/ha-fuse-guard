@@ -11,8 +11,8 @@ import uuid
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.const import UnitOfElectricCurrent, UnitOfPower
-from homeassistant.core import HomeAssistant
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfElectricCurrent, UnitOfPower
+from homeassistant.core import HomeAssistant, State
 from homeassistant.data_entry_flow import section
 from homeassistant.helpers import selector
 
@@ -64,6 +64,44 @@ _LIMIT_KEYS = tuple(DEFAULT_SHED_LOAD)
 _CONTROL_DOMAIN = {METHOD_SWITCH: "switch", METHOD_BUTTONS: "button", METHOD_CLIMATE: "climate"}
 
 
+def finder_phase(hass: HomeAssistant, power_entity: str) -> State | None:
+    """Phase Finder's sensor for a power sensor, if it has one.
+
+    Phase Finder (github.com/ulfben/phase-finder) names it after the power
+    sensor plus `_phase` and says which sensor it is about in
+    `source_entity_id`."""
+    candidate = hass.states.get(f"sensor.{power_entity.partition('.')[2]}_phase")
+    if candidate is not None and candidate.attributes.get("source_entity_id") == power_entity:
+        return candidate
+    return next(
+        (
+            state
+            for state in hass.states.async_all("sensor")
+            if state.attributes.get("source_entity_id") == power_entity
+            and "votes" in state.attributes
+        ),
+        None,
+    )
+
+
+def _phase_from_finder(
+    hass: HomeAssistant, power_entity: str, phases: int
+) -> tuple[str | None, str | None]:
+    """The load's phase as a load_phases value, or the error to show."""
+    state = finder_phase(hass, power_entity)
+    if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
+        return None, "phase_unknown"
+    if not state.attributes.get("certain", False):
+        return None, "phase_not_certain"
+    found = [p.strip().lower() for p in state.state.split("+")]
+    allowed = PHASE_KEYS[:phases]
+    if len(found) == 1 and found[0] in allowed:
+        return found[0], None
+    if sorted(found) == sorted(allowed):
+        return LOAD_PHASES_ALL, None
+    return None, "phase_two_phases"
+
+
 def _number(minimum: float, maximum: float, step: float, unit: str | None = None):
     config = selector.NumberSelectorConfig(
         min=minimum, max=maximum, step=step, mode=selector.NumberSelectorMode.BOX
@@ -95,7 +133,7 @@ def _load_schema(method: str, phases: int, count: int) -> vol.Schema:
     domain = _CONTROL_DOMAIN[method]
     fields: dict[Any, Any] = {
         vol.Required(CONF_NAME): selector.TextSelector(),
-        vol.Required(CONF_LOAD_PHASES): _select(
+        vol.Optional(CONF_LOAD_PHASES): _select(
             [*PHASE_KEYS[:phases], LOAD_PHASES_ALL], "shed_load_phases"
         ),
         vol.Required(CONF_CONTROL_ENTITY): selector.EntitySelector(
@@ -252,6 +290,15 @@ class ShedLoadSteps:
         if user_input is not None:
             values = {**user_input, **(user_input.get(SECTION_LIMITS) or {})}
             errors = _validate(self.hass, method, values)
+            if not errors and not user_input.get(CONF_LOAD_PHASES):
+                # Left empty: take it from Phase Finder.
+                phase, error = _phase_from_finder(
+                    self.hass, user_input[CONF_POWER_ENTITY], self._data[CONF_PHASES]
+                )
+                if error:
+                    errors[CONF_LOAD_PHASES] = error
+                else:
+                    user_input = {**user_input, CONF_LOAD_PHASES: phase}
             if not errors:
                 load = {
                     CONF_KIND: KIND_SWITCHED,

@@ -9,7 +9,8 @@
  *   show_meters: true             # optional: which meter each phase uses
  *
  * The card finds the guard's other entities (mode, phases, ceiling) through
- * the entity registry: same device, keyed by translation key.
+ * the entity registry: same device, keyed by translation key. A Load shedding
+ * section shows only when the guard has loads to shed.
  */
 
 const DOMAIN = "fuse_guard";
@@ -30,6 +31,18 @@ const STATUS_COLOR = {
   recovering: "var(--info-color, var(--primary-color))",
   full_rate: "var(--success-color)",
 };
+
+// Per shed load: what its status means, and in Shadow what it would mean.
+const SHED_LABEL = {
+  ready: "Ready",
+  idle: "Idle",
+  shed: "Off",
+  protected: "Protected",
+  limit_reached: "Cycle limit",
+  unavailable: "Unavailable",
+  disabled: "Disabled",
+};
+const DURATION_S = { s: 1, min: 60, h: 3600, d: 86400 };
 
 // The load isn't drawing in these, so the allowed power is only a figure.
 const LOAD_IDLE = new Set(["off", "inactive", "zero_request"]);
@@ -75,7 +88,11 @@ function guardEntities(hass, statusEntityId) {
   const byKey = {};
   if (!deviceId) return byKey;
   for (const entry of Object.values(registry)) {
-    if (entry.platform === DOMAIN && entry.device_id === deviceId && entry.translation_key) {
+    if (entry.platform !== DOMAIN || entry.device_id !== deviceId || !entry.translation_key) continue;
+    if (entry.translation_key === "shed_status") {
+      // One per load to shed.
+      (byKey.shed_status ||= []).push(entry.entity_id);
+    } else {
       byKey[entry.translation_key] = entry.entity_id;
     }
   }
@@ -110,7 +127,10 @@ class FuseGuardCard extends HTMLElement {
   }
 
   getCardSize() {
-    return 4 + (this._config?.show_log ? 3 : 0) + (this._config?.show_meters ? 2 : 0);
+    const sheds = guardEntities(this._hass || {}, this._config?.entity).shed_status?.length || 0;
+    return (
+      4 + (this._config?.show_log ? 3 : 0) + (this._config?.show_meters ? 2 : 0) + (sheds ? 1 + sheds : 0)
+    );
   }
 
   getGridOptions() {
@@ -121,7 +141,7 @@ class FuseGuardCard extends HTMLElement {
     const hass = this._hass;
     const status = hass.states[this._config.entity];
     const ids = guardEntities(hass, this._config.entity);
-    const watched = [this._config.entity, ...Object.values(ids)].map((id) => hass.states[id]);
+    const watched = [this._config.entity, ...Object.values(ids).flat()].map((id) => hass.states[id]);
     // Only redraw when one of our entities changed.
     const signature = watched.map((s) => s?.last_updated ?? "-").join("|");
     if (signature === this._signature) return;
@@ -235,12 +255,58 @@ class FuseGuardCard extends HTMLElement {
         }</div>`
       : "";
 
-    const modes = ids.mode
-      ? `<div class="modes" role="group" aria-label="Mode">${MODES.map(
-          ([value, label]) =>
-            `<button data-mode="${value}" class="${value === mode ? "on" : ""}" aria-pressed="${value === mode}">${label}</button>`,
-        ).join("")}</div>`
-      : "";
+    const modeButtons = (entityId, current, label) =>
+      entityId
+        ? `<div class="modes" role="group" aria-label="${label}" data-entity="${escapeHtml(entityId)}">${MODES.map(
+            ([value, text]) =>
+              `<button data-mode="${value}" class="${value === current ? "on" : ""}" aria-pressed="${value === current}">${text}</button>`,
+          ).join("")}</div>`
+        : "";
+    const modes = modeButtons(ids.mode, mode, "Mode");
+
+    // Load shedding: only when the guard has loads to shed. Each load in its
+    // shedding order, with what it is doing; in Shadow, "off" means it would be.
+    const shedIds = ids.shed_status || [];
+    const shedMode = hass.states[ids.shedding_mode]?.state;
+    let shedding = "";
+    if (shedIds.length) {
+      const rows = shedIds
+        .map((id) => hass.states[id])
+        .filter(Boolean)
+        .sort((x, y) => (x.attributes.order ?? 99) - (y.attributes.order ?? 99))
+        .map((state) => {
+          const attrs = state.attributes;
+          const shadow = attrs.mode === "shadow";
+          const off = state.state === "shed";
+          const label = off && shadow ? "Would be off" : SHED_LABEL[state.state] || state.state;
+          const name = attrs.load || attrs.friendly_name || state.entity_id;
+          return `<span class="name">${escapeHtml(name)}</span>
+            <span class="shed-state ${escapeHtml(state.state)}${off ? " off" : ""}">${escapeHtml(label)}</span>
+            <span class="reason" title="${escapeHtml(attrs.last_reason || "")}">${escapeHtml(attrs.reason || "")}</span>`;
+        })
+        .join("");
+      const count = number(hass.states[ids.sheds_24h]);
+      const shedTime = hass.states[ids.shed_time_24h];
+      const shedSeconds =
+        number(shedTime) === null
+          ? null
+          : number(shedTime) * (DURATION_S[shedTime.attributes.unit_of_measurement] || 1);
+      const shedDay =
+        count !== null
+          ? `<div class="legend day">Last 24 h: ${count} ${count === 1 ? "shed" : "sheds"}${
+              shedSeconds ? ` · ${formatDuration(shedSeconds)} off` : ""
+            }</div>`
+          : "";
+      shedding = `
+        <div class="shedding">
+          <div class="header">
+            <div class="subtitle">Load shedding</div>
+            ${modeButtons(ids.shedding_mode, shedMode, "Shedding mode")}
+          </div>
+          <div class="sheds">${rows}</div>
+          ${shedDay}
+        </div>`;
+    }
 
     this.shadowRoot.innerHTML = `
       <ha-card>
@@ -255,6 +321,7 @@ class FuseGuardCard extends HTMLElement {
         <div class="phases">${phases}${loadRow}</div>
         ${hasMarker ? `<div class="legend">Marker: guard limit ${threshold.toFixed(1)} A</div>` : ""}
         ${dayLine}
+        ${shedding}
         ${meters}
         ${log}
       </ha-card>${STYLE}`;
@@ -268,19 +335,21 @@ class FuseGuardCard extends HTMLElement {
         }),
       );
     });
-    this.shadowRoot.querySelectorAll(".modes button").forEach((button) =>
-      button.addEventListener("click", () => this._setMode(ids.mode, button.dataset.mode, mode)),
-    );
+    this.shadowRoot.querySelectorAll(".modes button").forEach((button) => {
+      const entityId = button.parentElement.dataset.entity;
+      const shed = entityId === ids.shedding_mode;
+      button.addEventListener("click", () =>
+        this._setMode(entityId, button.dataset.mode, shed ? shedMode : mode, shed),
+      );
+    });
   }
 
-  _setMode(entityId, option, current) {
+  _setMode(entityId, option, current, shedding = false) {
     if (option === current) return;
-    if (
-      option === "active" &&
-      !window.confirm("Let Fuse Guard change the load's setpoint? In Shadow mode it only logs.")
-    ) {
-      return;
-    }
+    const question = shedding
+      ? "Let Fuse Guard switch off, pause or soft-stop the loads you listed? In Shadow mode it only logs."
+      : "Let Fuse Guard change the load's setpoint? In Shadow mode it only logs.";
+    if (option === "active" && !window.confirm(question)) return;
     this._hass.callService("select", "select_option", { entity_id: entityId, option });
   }
 }
@@ -319,6 +388,18 @@ const STYLE = `<style>
     font-size: 0.85em; display: grid; gap: 4px; }
   .log .time { color: var(--secondary-text-color); margin-right: 8px; font-variant-numeric: tabular-nums; }
   .warning { color: var(--error-color); }
+  .shedding { margin: 12px 0 0; padding: 8px 0 0; border-top: 1px solid var(--divider-color); }
+  .subtitle { font-weight: 500; }
+  .shedding .modes button { padding: 2px 10px; font-size: 0.8em; }
+  .sheds { display: grid; grid-template-columns: auto auto 1fr; gap: 4px 12px; align-items: baseline;
+    margin-top: 8px; font-size: 0.9em; }
+  .sheds .name { white-space: nowrap; }
+  .sheds .reason { color: var(--secondary-text-color); font-size: 0.9em; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  .shed-state { white-space: nowrap; color: var(--secondary-text-color); }
+  .shed-state.ready { color: var(--primary-text-color); }
+  .shed-state.off { color: var(--warning-color); font-weight: 600; }
+  .shed-state.unavailable, .shed-state.limit_reached { color: var(--error-color); }
 </style>`;
 
 class FuseGuardCardEditor extends HTMLElement {

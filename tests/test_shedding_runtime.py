@@ -881,3 +881,8 @@ async def test_a_climate_record_with_no_saved_mode_is_left_for_a_person(
     assert record.stage is Stage.OFF
     assert calls["climate.set_hvac_mode"] == []
     assert sum("No safe way to restore" in item.message for item in caplog.records) == 1
+
+
+async def test_the_status_names_the_load_and_its_place(hass: HomeAssistant, setup) -> None:
+    attrs = hass.states.get("sensor.house_dishwasher_shedding").attributes
+    assert (attrs["load"], attrs["order"]) == ("Dishwasher", 2)
