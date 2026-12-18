@@ -811,6 +811,26 @@ async def test_stopping_keeps_the_minimum_on_time_of_a_load_resumed_by_hand(
     assert entry.runtime_data.shedding.state.protected_until["ln35"] == pytest.approx(until, abs=1)
 
 
+async def test_status_attributes_show_the_off_time_and_recent_sheds(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, _, _ = setup
+    set_loads(hass, washer=60)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    set_loads(hass, washer=60, dishwasher=0, dishwasher_switch="off")
+    await advance(hass, freezer, 10, l3=20)
+    record = entry.runtime_data.shedding.state.shed["dishwasher"]
+    attributes = hass.states.get("sensor.house_dishwasher_shedding").attributes
+    assert record.off_since is not None
+    assert attributes["off_since"] == record.off_since
+    assert attributes["off_since"] != record.since
+    assert attributes["sheds_1h"] == 1
+    assert attributes["sheds_24h"] == 1
+    assert attributes["last_reason"].startswith("shed Dishwasher")
+    assert attributes["reason"]
+
+
 async def test_a_climate_record_with_no_saved_mode_is_left_for_a_person(
     hass: HomeAssistant, freezer: FrozenDateTimeFactory, caplog: pytest.LogCaptureFixture
 ) -> None:

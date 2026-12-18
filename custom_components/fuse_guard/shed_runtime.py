@@ -162,6 +162,7 @@ def state_from_store(stored: dict[str, Any] | None) -> ShedState:
     return ShedState(
         shed=shed,
         history={k: tuple(float(t) for t in v) for k, v in (stored.get("history") or {}).items()},
+        last_reason={k: str(v) for k, v in (stored.get("last_reason") or {}).items()},
         protected_until={k: float(v) for k, v in (stored.get("protected_until") or {}).items()},
         last_action_ts=stored.get("last_action_ts"),
     )
@@ -179,6 +180,7 @@ def state_to_store(state: ShedState) -> dict[str, Any]:
             for k, r in state.shed.items()
         },
         "history": {k: list(v) for k, v in state.history.items() if v},
+        "last_reason": dict(state.last_reason),
         "protected_until": dict(state.protected_until),
         "last_action_ts": state.last_action_ts,
     }
@@ -755,13 +757,17 @@ class Shedding:
         view = self._view()
         record = self.state.shed.get(key) or view.shed.get(key)
         _, reason = self.status(key)
+        now = self._now()
+        history = view.history.get(key, ())
         return {
             "reason": reason,
             "mode": self.mode,
             "stage": record.stage.value if record else None,
-            "off_since": record.since if record else None,
+            "off_since": (record.off_since or record.since) if record else None,
             "expected_w": record.expected_w if record else None,
-            "sheds_24h": len(view.history.get(key, ())),
+            "sheds_1h": sum(1 for t in history if 0 <= now - t < 3600),
+            "sheds_24h": len(history),
+            "last_reason": view.last_reason.get(key) or self.state.last_reason.get(key),
             "entity_id": self.by_key[key][CONF_CONTROL_ENTITY],
         }
 

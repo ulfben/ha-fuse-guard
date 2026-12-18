@@ -176,6 +176,7 @@ class ShedInputs:
 class ShedState:
     shed: dict[str, ShedRecord] = field(default_factory=dict)
     history: dict[str, tuple[float, ...]] = field(default_factory=dict)  # shed times
+    last_reason: dict[str, str] = field(default_factory=dict)  # why each was last shed
     protected_until: dict[str, float] = field(default_factory=dict)
     over_since: dict[str, float] = field(default_factory=dict)  # per phase, reading time
     reported: frozenset[str] = frozenset()  # phases with "nothing to shed" logged
@@ -344,6 +345,8 @@ def decide_shed(settings: ShedSettings, inputs: ShedInputs, state: ShedState) ->
         action = ShedAction(kind, key, reason, **extra)
         if kind not in (ActionKind.NOTHING, ActionKind.OVERDUE):
             state = replace(state, last_action_ts=now)
+        if kind is ActionKind.SHED and key is not None:
+            state = replace(state, last_reason={**state.last_reason, key: reason})
 
     def restoring(key: str, record: ShedRecord, **changes) -> None:
         """Move a record to RESTORING (in shadow: straight back on)."""
