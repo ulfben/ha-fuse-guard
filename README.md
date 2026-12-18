@@ -281,7 +281,8 @@ There are three ways to take a load off:
   Home Connect washing machine). You also pick the sensor that shows whether
   the program runs, and its states for running and paused.
 - **Climate off**: an air-to-air heat pump goes to `off` and later back to
-  the mode it had.
+  the mode it had. If the guard has no saved mode to go back to, it leaves the
+  heat pump off and warns once, so you can set it yourself.
 - **Switch off**: a smart plug cuts the power. Only for appliances that resume
   after a power cut, and with fewer, longer cuts by default, since a power cut
   is harder on an appliance than a pause.
@@ -312,12 +313,20 @@ How it decides:
    and keep it off.
 5. **It only turns back on what it turned off itself.** If you turn the load
    back on, change its mode by hand, or its program ends, the guard lets it
-   go, also when Home Assistant is stopping. A restart, switching shedding
-   off, or changing the settings brings back everything it shed, even a load
-   you removed from the list or whose entities you changed: the guard
-   restores, and watches, the appliance it actually shed. What it shed is
-   saved before the load is touched, so this holds after a crash too.
-   Switching shedding off or on starts the timing of an overload afresh.
+   go, also when Home Assistant is stopping, and it leaves a load you resumed
+   by hand its minimum on time. A restart, switching shedding off, or changing
+   the settings brings back everything it shed, even a load you removed from
+   the list or whose phases or entities you changed: the guard uses the phases
+   and timing that record was shed under, restores, and watches the appliance
+   it actually shed. A load still off when Home Assistant starts is owed that
+   restore, whatever its room or keep-off setting, until it runs again; one
+   that can't be read is skipped and doesn't hold up shedding elsewhere. What
+   it shed is saved before the load is touched, so this holds after a crash
+   too. Switching shedding off or on starts the timing of an overload afresh.
+
+Each load's status sensor shows `off_since` (when the load reported off),
+`sheds_1h`, `sheds_24h` and `last_reason`, next to `reason` for what it is
+doing now.
 
 | Per load | Pause or climate | Switch |
 |---|---|---|

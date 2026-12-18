@@ -615,12 +615,16 @@ are never touched by it.
   reading, the load's power, the predicted relief and the reason, e.g. "Shed
   dishwasher: L3 23.4 A for 60 s, battery idle, −8.3 A expected".
 - Per load: a **status** sensor (`ready`, `idle`, `shed`, `protected`,
-  `limit_reached`, `unavailable`, `disabled`) with attributes `off_since`,
-  `expected_w`, `sheds_1h`, `sheds_24h`, `last_reason`. Also an **allow
-  shedding** switch.
+  `limit_reached`, `unavailable`, `disabled`) with attributes `off_since` (when
+  the load itself reported off, falling back to the command), `expected_w`,
+  `sheds_1h`, `sheds_24h` and `last_reason` (why it was last shed; the
+  sensor's `reason` says what it is doing now). Also an **allow shedding**
+  switch.
 - Rolling 24 h stats next to the existing ones: **sheds**, **shed minutes**,
   and **time over with nothing to shed**. The last one measures what shedding
-  can't fix (12-08, 12-09).
+  can't fix (12-08, 12-09). Time over the limit while the battery can still
+  give relief counts as **neither** shed **nor** nothing to shed: the throttle
+  is still working, and is meant to stay out of both.
 - Diagnostics add the shed records and the per-load decisions.
 - Not built yet: the card doesn't list shed loads.
 
@@ -635,6 +639,16 @@ are never touched by it.
   one action per evaluation: shed, restore, forced restore, retry, failed,
   released, overdue or nothing to shed. Each record has a `Stage`
   (shedding, off, restoring, restored).
+- A record keeps what the guard needs while it owns the load. `owed` marks a
+  load that was still off when Home Assistant started: it is due a restore
+  whatever its room and keep-off setting, and that survives the 5-minute
+  retries. `blocked` marks one only a person can restore (a climate load with
+  no saved mode): it stays OFF, warns once and is never retried. The record
+  also saves the phases and the timing it was shed under, so editing or
+  removing the load cannot move a restore to another phase or shorten the
+  window for a late pause. The removed, owed, restore-all and room-based
+  paths pick from one `restorable()` list, and `ShedDecision` no longer
+  carries the unused `reserved_a`.
 - Over-since uses each phase's **newest** reading, not the highest fresh one:
   a 10 s spike seen by a meter that reports every 40 s would otherwise stay
   "over" for 40 s and defeat the shedding delay.
@@ -673,3 +687,9 @@ are never touched by it.
    `released`, `overdue`, `nothing`), `load`, `phase`, `current_a`, `power_w` and
    `message`, so a notification is an automation on that event.
 4. Not built yet: the dashboard card doesn't list shed loads yet.
+5. A climate record with no saved HVAC mode (decided 2026-12-18): no safe
+   mode can be guessed, so the record stays OFF, is marked `blocked`, and a
+   warning is logged once for a person to resolve. It is never retried.
+6. Restarts (decided 2026-12-18): every load still off when Home Assistant
+   starts is owed a restore, whatever its room or keep-off setting. A load
+   that cannot be read is skipped and does not hold up shedding elsewhere.
