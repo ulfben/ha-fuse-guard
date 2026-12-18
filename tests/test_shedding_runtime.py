@@ -533,6 +533,28 @@ async def test_an_overload_is_timed_afresh_after_a_mode_change(
     assert calls["button.press"][0].data == {"entity_id": "button.washer_pause"}
 
 
+async def test_a_stale_reading_does_not_start_the_clock_after_a_mode_change(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """A reading taken before Active was switched on must not count the overload."""
+    _, calls, _ = setup
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 50, l3=20)
+    await set_shed_mode(hass, "off")
+    await advance(hass, freezer, 60, l3=20)
+    # No meter report for 55 s, then Active is switched on and the first
+    # fresh reading arrives 5 s later.
+    freezer.tick(timedelta(seconds=55))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    await set_shed_mode(hass, "active")
+    assert calls["button.press"] == []
+    await advance(hass, freezer, 10, l3=20)
+    assert calls["button.press"] == []
+    await advance(hass, freezer, 50, l3=20)
+    assert calls["button.press"][0].data == {"entity_id": "button.washer_pause"}
+
+
 async def test_an_unavailable_load_at_startup_does_not_stop_all_shedding(
     hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
 ) -> None:

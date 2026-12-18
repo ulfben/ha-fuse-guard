@@ -713,11 +713,21 @@ class Shedding:
             return
         # Real records stay: the next evaluation restores them in any mode.
         # Pretend ones go; shadow history stays, apart from the real one.
-        # An overload is timed afresh in the new mode.
+        # An overload is timed afresh in the new mode: a reading taken before
+        # the change must not start the clock.
+        now = self._now()
         self.shadow_state = replace(
-            self.shadow_state, shed={}, last_action_ts=None, over_since={}, reported=frozenset()
+            self.shadow_state,
+            shed={},
+            last_action_ts=None,
+            over_since={p: now for p in self._phase_keys},
+            reported=frozenset(),
         )
-        self.state = replace(self.state, over_since={}, reported=frozenset())
+        self.state = replace(
+            self.state,
+            over_since={p: now for p in self._phase_keys},
+            reported=frozenset(),
+        )
         self.mode = mode
 
     # Presentation
