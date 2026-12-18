@@ -10,7 +10,7 @@ at the reference installation.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 from .sources import PhaseSample
@@ -70,6 +70,10 @@ class Inputs:
     actual_w: float | None  # consumption, sign-corrected; None: missing or stale
     active: bool | None  # None: active indicator missing or stale
     command_changed_ts: float  # last change of the readback or the active indicator
+    # Amps per phase kept free for shed loads waiting to come back. A start or
+    # recovery step never takes them, or the battery would keep a shed
+    # dishwasher off until its maximum off time.
+    reserved_a: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -150,6 +154,15 @@ def decide(settings: Settings, inputs: Inputs, state: GuardState) -> Decision:
     over_a = round(max(0.0, current_max - s.threshold_a), 2)
     over_is_real = grid_valid and settings_valid and over_a >= s.min_over_a
     headroom_a = s.threshold_a - current_max
+    # What a start or a recovery step may take: the headroom, less the room kept
+    # for shed loads on each phase.
+    if grid_valid and i.reserved_a:
+        give_a = min(
+            s.threshold_a - p.current - i.reserved_a.get(key, 0.0)
+            for key, p in zip(s.load_phases, samples, strict=True)
+        )
+    else:
+        give_a = headroom_a
 
     # A load that just turned on starts from what the headroom allows, not from
     # the ceiling it had when it last ran: the house may be much busier now, and
@@ -159,7 +172,7 @@ def decide(settings: Settings, inputs: Inputs, state: GuardState) -> Decision:
     starting = inputs_valid and active and not state.was_active
     if starting:
         own_a = max(0.0, i.actual_w) / s.watts_per_amp if i.actual_w is not None else 0.0
-        room_a = max(0.0, headroom_a + own_a)
+        room_a = max(0.0, give_a + own_a)
         start_w = _floor_step(room_a * s.watts_per_amp * s.recovery_gain, s.step_w)
         safe_limit_w = min(target_w, start_w)
 
@@ -194,7 +207,7 @@ def decide(settings: Settings, inputs: Inputs, state: GuardState) -> Decision:
     # A recovery step never takes more than the headroom: near the limit a whole
     # step would tip the phases over it, where the guard would sit inside its
     # min_over tolerance and then cut again (a sawtooth just above the limit).
-    room_w = _floor_step(max(0.0, headroom_a) * s.watts_per_amp, s.step_w)
+    room_w = _floor_step(max(0.0, give_a) * s.watts_per_amp, s.step_w)
     has_room = room_w >= s.step_w
     recovery_due = (
         state.last_recovery_ts is None or now - state.last_recovery_ts >= s.recovery_interval_s
@@ -208,7 +221,7 @@ def decide(settings: Settings, inputs: Inputs, state: GuardState) -> Decision:
         and tracking
         and (recovery_due or baseline_w == 0)
     )
-    recovery_jump_w = min(max(s.step_w, headroom_a * s.watts_per_amp * s.recovery_gain), room_w)
+    recovery_jump_w = min(max(s.step_w, give_a * s.watts_per_amp * s.recovery_gain), room_w)
     drop_w = s.base_drop_w + cut_over_a * s.watts_per_amp
     cutting = over_is_real and down_due and over_sample_fresh
 

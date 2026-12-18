@@ -8,6 +8,7 @@ import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
@@ -37,6 +38,7 @@ from custom_components.fuse_guard.const import (
     KIND_SETPOINT,
 )
 from custom_components.fuse_guard.logbook import async_describe_events
+from custom_components.fuse_guard.sources import PhaseSample
 
 SETPOINT = "number.battery_power"
 EMS_MODE = "sensor.ems_mode"
@@ -372,3 +374,60 @@ async def test_over_limit_time_ignores_the_minimum_overload(
         async_fire_time_changed(hass)
         await hass.async_block_till_done()
     assert float(hass.states.get(over_id).state) > 0
+
+
+async def test_an_outside_raise_of_the_setpoint_counts_as_a_new_reduction(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """Writing the setpoint back down after someone else raised it must wait
+    for that cut to show, just like the guard's own reduction."""
+    entry, _ = setup
+    guard = entry.runtime_data
+    await set_mode(hass, "active")
+    hass.states.async_set(SETPOINT, "0", {"unit_of_measurement": "W", "max": 10000})
+    set_phases(hass, l3=20)
+    await hass.async_block_till_done()
+    first = guard._reduction_ts
+    assert first is not None
+    freezer.tick(timedelta(seconds=31))
+    set_phases(hass, l3=20)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert guard._reduction_settled(dt_util.utcnow().timestamp())
+    # An outside scheduler raises the battery, while the guard still asks for 0.
+    hass.states.async_set(SETPOINT, "5000", {"unit_of_measurement": "W", "max": 10000})
+    set_phases(hass, l3=20)
+    await hass.async_block_till_done()
+    assert guard.decision.requested_w == 0
+    assert guard._reduction_ts > first
+    assert not guard._reduction_settled(dt_util.utcnow().timestamp() + 1)
+
+
+async def test_a_settled_reduction_stays_settled_when_a_meter_drops(
+    hass: HomeAssistant, setup
+) -> None:
+    """Once the meters have shown a reduction, a missing phase must not
+    unsettle it and hold up shedding."""
+    entry, _ = setup
+    guard = entry.runtime_data
+    now = dt_util.utcnow().timestamp()
+    guard._reduction_ts = now - 31
+    guard._reduction_shown = False
+    assert guard._reduction_settled(now)
+    # The phase meter drops out after the reduction was seen.
+    guard.phases["l3"] = PhaseSample(None, "", 0.0, 0, None)
+    assert guard._reduction_settled(now + 1)
+
+
+async def test_a_phase_with_no_reading_does_not_block_a_settled_reduction(
+    hass: HomeAssistant, setup
+) -> None:
+    entry, _ = setup
+    guard = entry.runtime_data
+    now = dt_util.utcnow().timestamp()
+    guard._reduction_ts = now - 31
+    guard._reduction_shown = False
+    guard.phases["l1"] = PhaseSample(8, "meter", now, 1, None)
+    guard.phases["l2"] = PhaseSample(8, "meter", now, 1, None)
+    guard.phases["l3"] = PhaseSample(None, "", 0.0, 0, None)
+    assert guard._reduction_settled(now)

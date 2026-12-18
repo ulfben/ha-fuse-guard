@@ -36,7 +36,6 @@ from .const import (
     CONF_FUSE_A,
     CONF_INTERVAL_S,
     CONF_LOAD_PHASES,
-    CONF_LOADS,
     CONF_MARGIN_A,
     CONF_MIN_OVER_A,
     CONF_ON_MISSING_DATA,
@@ -48,6 +47,7 @@ from .const import (
     CONF_RESPONSE_S,
     CONF_SETPOINT_ENTITY,
     CONF_SETTLING_S,
+    CONF_SHED_RESPONSE_S,
     CONF_STARTUP_HOLD_S,
     CONF_STEP_W,
     CONF_TARGET_ENTITY,
@@ -63,6 +63,7 @@ from .const import (
     MODE_SHADOW,
     PHASE_KEYS,
     SIGN_NEGATIVE,
+    setpoint_load,
 )
 from .controller import (
     START_REASON,
@@ -74,6 +75,8 @@ from .controller import (
     Status,
     decide,
 )
+from .shed_runtime import Shedding
+from .shedder import ActionKind, ShedAction
 from .sources import PhaseSample, Reading, select_phase
 from .stats import RollingStats, Summary
 
@@ -103,6 +106,10 @@ def _number(state: State | None) -> float | None:
         return None
 
 
+# The throttled load still draws this much after a cut to 0: relief to come.
+_STILL_DRAWING_W = 100.0
+
+
 class FuseGuard:
     """Owns one guard: its subscriptions, its persisted state and its decisions."""
 
@@ -110,7 +117,7 @@ class FuseGuard:
         self.hass = hass
         self.entry = entry
         self.options: dict[str, Any] = {**DEFAULT_ADVANCED, **entry.options}
-        self.load: dict[str, Any] = self.options[CONF_LOADS][0]
+        self.load: dict[str, Any] = setpoint_load(self.options)
         self.phase_keys: tuple[str, ...] = PHASE_KEYS[: self.options[CONF_PHASES]]
         load_phases = self.load.get(CONF_LOAD_PHASES, LOAD_PHASES_ALL)
         self.load_phases = self.phase_keys if load_phases == LOAD_PHASES_ALL else (load_phases,)
@@ -122,6 +129,12 @@ class FuseGuard:
         self.target_w: float = float(self.load.get(CONF_TARGET_W, 0))
         self.state = GuardState(ceiling_w=0.0, started_ts=0.0)
         self.decision: Decision | None = None
+        # When the throttle last asked the battery for less. Shedding waits
+        # until a reading taken after that could show it.
+        self._reduction_ts: float | None = None
+        # Once the meters have shown a reduction, later missing samples must
+        # not unsettle it; only the next reduction can.
+        self._reduction_shown = False
         self.phases: dict[str, PhaseSample] = {}
         self.history: deque[dict[str, Any]] = deque(maxlen=HISTORY_LENGTH)
         self.stats = RollingStats()
@@ -137,6 +150,9 @@ class FuseGuard:
         self._burst: asyncio.Task[None] | None = None
         self._active_check: Callable[[Any], bool] | None = None
         self._condition_entities: list[str] = []
+        self.shedding = Shedding(
+            hass, self.options, self.phase_keys, self._record_shed_action, self._save_now
+        )
 
     # Lifecycle
 
@@ -147,6 +163,7 @@ class FuseGuard:
         stored = await self._store.async_load() or {}
         self.mode = stored.get("mode", MODE_SHADOW)
         self.stats = RollingStats(stored.get("stats"))
+        self.shedding.load_stored(stored)
         if self.fixed_target:
             self.target_w = float(stored.get("target_w", self.target_w))
         now = dt_util.utcnow().timestamp()
@@ -185,6 +202,10 @@ class FuseGuard:
         if self._burst is not None:
             self._burst.cancel()
             self._burst = None
+        # Bring back what we shed. Every record is kept until the next start
+        # sees the load running again, or restores it then.
+        async with self._lock:
+            await self.shedding.restore_all()
         await self._store.async_save(self._stored())
 
     def _watched_entities(self) -> list[str]:
@@ -197,6 +218,7 @@ class FuseGuard:
         ):
             if entity_id := self.load.get(key):
                 entities.append(entity_id)
+        entities += self.shedding.watched_entities()
         return sorted({*entities, *self._condition_entities})
 
     async def _compile_conditions(self) -> None:
@@ -222,6 +244,7 @@ class FuseGuard:
             "last_cut_ts": self.state.last_cut_ts,
             "last_recovery_ts": self.state.last_recovery_ts,
             "stats": self.stats.as_list(),
+            **self.shedding.stored(),
         }
 
     # Entities
@@ -233,6 +256,17 @@ class FuseGuard:
 
     async def async_set_mode(self, mode: str) -> None:
         self.mode = mode
+        self._store.async_delay_save(self._stored, 1)
+        await self.async_evaluate()
+
+    async def async_set_shed_mode(self, mode: str) -> None:
+        async with self._lock:
+            await self.shedding.set_mode(mode)
+        self._store.async_delay_save(self._stored, 1)
+        await self.async_evaluate()
+
+    async def async_set_shed_enabled(self, key: str, enabled: bool) -> None:
+        self.shedding.enabled[key] = enabled
         self._store.async_delay_save(self._stored, 1)
         await self.async_evaluate()
 
@@ -367,6 +401,7 @@ class FuseGuard:
             actual_w=actual,
             active=active,
             command_changed_ts=command_changed_ts,
+            reserved_a=self.shedding.reserved_a(),
         )
 
     async def _evaluate_once(self) -> None:
@@ -374,12 +409,73 @@ class FuseGuard:
         inputs = self._inputs(now)
         if self.mode == MODE_OFF:
             self.decision = None
-            return
+        else:
+            await self._throttle(now, inputs)
+        # The throttle goes first: shedding only acts when it has nothing left,
+        # and its last reduction has had time to show.
+        relief = (
+            self.mode == MODE_ACTIVE
+            and self.decision is not None
+            and inputs.active is True
+            and (
+                self.decision.requested_w > 0
+                or (inputs.actual_w or 0.0) > _STILL_DRAWING_W
+                or not self._reduction_settled(now)
+            )
+        )
+        await self.shedding.evaluate(now, self.phases, relief)
+        shed = self.shedding.decision
+        if shed is not None:
+            self.stats.record_shed(
+                now,
+                shed.action is not None and shed.action.kind is ActionKind.SHED,
+                self.shedding.anything_shed,
+                shed.nothing_to_shed,
+            )
 
+    def _reduction_settled(self, now: float) -> bool:
+        """The battery's last reduction can show: the response time has passed
+        and every phase has a reading taken after that."""
+        if self._reduction_ts is None or self._reduction_shown:
+            return True
+        shown = self._reduction_ts + self.options[CONF_SHED_RESPONSE_S]
+        if now < shown:
+            return False
+        for sample in self.phases.values():
+            if sample is None or sample.current is None:
+                continue  # no sample from this phase: it doesn't block
+            newest = max((ts for _, ts in sample.readings), default=sample.timestamp)
+            if newest is None:
+                continue
+            if newest < shown:
+                return False
+        self._reduction_shown = True
+        return True
+
+    async def _throttle(self, now: float, inputs: Inputs) -> None:
         settings = self._settings()
         decision = decide(settings, inputs, self.state)
         self._record_stats(now, settings, decision)
         previous = self.decision
+        # A real reduction, not a cut that re-stamps a setpoint already at 0.
+        # So is writing the setpoint back down after someone else raised it
+        # while the guard's own request stood still. What counts is the write
+        # against the setpoint the device actually has now: our last write
+        # while it is still settling, the readback after that.
+        last_write = previous.state.last_write_w if previous is not None else None
+        last_ts = previous.state.last_write_ts if previous is not None else None
+        settling = (
+            last_write is not None
+            and last_ts is not None
+            and (0 <= now - last_ts < self.options[CONF_SETTLING_S])
+        )
+        actual_w = last_write if settling else inputs.readback_w
+        reduction = previous is not None and decision.requested_w < previous.requested_w
+        if not reduction and decision.write_w is not None and actual_w is not None:
+            reduction = decision.write_w < actual_w
+        if reduction:
+            self._reduction_ts = now
+            self._reduction_shown = False
         self.decision = decision
         if self.mode == MODE_SHADOW and decision.write_w is not None:
             # Nothing was written, so don't pretend the setpoint is on its way.
@@ -437,6 +533,54 @@ class FuseGuard:
             self._stats_saved_minute = minute
             self._store.async_delay_save(self._stored, 5)
 
+    def _record_shed_action(self, action: ShedAction, mode: str) -> None:
+        load = self.shedding.by_key.get(action.load) if action.load else None
+        record = self.shedding.state.shed.get(action.load) if action.load else None
+        name = load["name"] if load else (record.name if record else action.load)
+        message = action.reason
+        self.history.append(
+            {
+                "time": dt_util.utcnow().isoformat(),
+                "mode": mode,
+                "status": f"shed:{action.kind.value}",
+                "message": message,
+                "write_w": None,
+            }
+        )
+        self._fire(
+            {
+                "mode": mode,
+                "shed_action": action.kind.value,
+                "load": name,
+                "phase": action.phase,
+                "current_a": action.current_a,
+                "power_w": action.power_w,
+                "message": message,
+            }
+        )
+        self._store.async_delay_save(self._stored, 1)
+
+    async def _save_now(self) -> None:
+        """Shed records go to disk before the load is touched."""
+        await self._store.async_save(self._stored())
+
+    def _fire(self, data: dict[str, Any]) -> None:
+        """Fire an action event tied to the status sensor (and so the device),
+        so the logbook can filter to it and the device page shows it."""
+        registry = er.async_get(self.hass)
+        status = registry.async_get_entity_id("sensor", DOMAIN, f"{self.entry.entry_id}_status")
+        reg_entry = registry.async_get(status) if status else None
+        self.hass.bus.async_fire(
+            EVENT_ACTION,
+            {
+                ATTR_ENTITY_ID: status,
+                "device_id": reg_entry.device_id if reg_entry else None,
+                "entry_id": self.entry.entry_id,
+                "name": self.entry.title,
+                **data,
+            },
+        )
+
     def _record(self, decision: Decision) -> None:
         entry = {
             "time": dt_util.utcnow().isoformat(),
@@ -447,25 +591,14 @@ class FuseGuard:
         }
         self.history.append(entry)
         if decision.write_w is not None:
-            # Tie the event to the status sensor (and so the device), so the
-            # logbook can filter to it and the device page shows it.
-            registry = er.async_get(self.hass)
-            status = registry.async_get_entity_id("sensor", DOMAIN, f"{self.entry.entry_id}_status")
-            reg_entry = registry.async_get(status) if status else None
-            device_id = reg_entry.device_id if reg_entry else None
-            self.hass.bus.async_fire(
-                EVENT_ACTION,
+            self._fire(
                 {
-                    ATTR_ENTITY_ID: status,
-                    "device_id": device_id,
-                    "entry_id": self.entry.entry_id,
-                    "name": self.entry.title,
                     "mode": self.mode,
                     "status": decision.status.value,
                     "message": decision.message,
                     "write_w": decision.write_w,
                     "setpoint_entity": self.setpoint_entity,
-                },
+                }
             )
 
     # Presentation
@@ -541,4 +674,5 @@ class FuseGuard:
             "state": asdict(self.state),
             "phases": {key: asdict(sample) for key, sample in self.phases.items()},
             "history": list(self.history),
+            "shedding": self.shedding.diagnostics(),
         }
