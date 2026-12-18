@@ -760,6 +760,8 @@ class Shedding:
         now = self._now()
         history = view.history.get(key, ())
         return {
+            "load": self.by_key[key][CONF_NAME],
+            "order": [load[CONF_LOAD_ID] for load in self.loads].index(key) + 1,
             "reason": reason,
             "mode": self.mode,
             "stage": record.stage.value if record else None,

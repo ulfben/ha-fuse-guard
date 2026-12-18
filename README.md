@@ -184,7 +184,7 @@ and what each one does, are listed under [How it decides](#how-it-decides).
 | Limiting | On while the guard holds the load below its target |
 | Target power | Only when the target is a fixed value |
 | Shedding mode | Off, Shadow or Active for load shedding, separate from the Mode above. Only with switched loads |
-| *Load* shedding | Per switched load: ready, idle, shed, protected, cycle limit reached, unavailable or disabled. Attributes: the reason, when it went off, and its sheds in the last 24 hours |
+| *Load* shedding | Per switched load: ready, idle, shed, protected, cycle limit reached, unavailable or disabled. Attributes: `reason` (what it is doing now), `last_reason` (why it was last shed), `off_since` (when it reported off), `sheds_1h` and `sheds_24h` |
 | Shed *load* | Per switched load: turn off to keep the guard away from it |
 | Sheds, Time shed, Time over with nothing to shed (24 h) | Load shedding over the last 24 hours. The last one is overload time shedding couldn't fix: nothing eligible was running |
 | Cuts, Limited starts, Time over limit, Peak phase current (24 h) | What happened over the last 24 hours, rolling, so a night of charging isn't split at midnight. Time over limit counts from the limit plus the minimum overload, where the guard starts to cut. Cuts include starts into an overload; the peak has the time it happened as an attribute. Kept across restarts |
@@ -202,6 +202,12 @@ the fuse, the power the guard allows the load against its target (greyed out
 while the load is off), the status line, a mode switch (it asks before going
 Active) and a line on the last 24 hours
 ("Last 24 h: 1 cut · 11 s over the limit · peak 19.2 A at 00:48").
+
+With loads to shed, the card also has a **Load shedding** section: its own
+Off / Shadow / Active switch (it asks before going Active), each load in its
+shedding order with what it is doing and why ("Would be off" in Shadow), and
+the sheds over the last 24 hours. Without loads to shed, the section isn't
+shown.
 
 Two optional sections:
 
@@ -271,6 +277,10 @@ The defaults suit a battery that follows a new setpoint in about 10 s.
 
 ## Load shedding
 
+> **Experimental.** New in this release. Start with **Shedding mode: Shadow**
+> and read what it would have done for a few days before you switch it to
+> Active.
+
 Throttling only helps while the throttled load runs. When the house itself
 overloads a phase, for example a dishwasher, a washing machine and a heat pump
 heating at the same time, the guard can take whole loads off that phase.
@@ -286,6 +296,15 @@ There are three ways to take a load off:
 - **Switch off**: a smart plug cuts the power. Only for appliances that resume
   after a power cut, and with fewer, longer cuts by default, since a power cut
   is harder on an appliance than a pause.
+
+Each load needs its phase. If you use
+[Phase Finder](https://github.com/ulfben/phase-finder), leave **Phase** empty:
+the guard takes it from Phase Finder's answer for the load's power sensor,
+once Phase Finder is sure of it. A load Phase Finder finds on all three phases
+is counted on all three. The guard asks you to pick when Phase Finder has no
+answer yet, isn't sure, or finds the load on two phases. The phase is saved
+when you save the load, so if you later move the appliance, edit the load
+again.
 
 How it decides:
 
@@ -323,10 +342,6 @@ How it decides:
    that can't be read is skipped and doesn't hold up shedding elsewhere. What
    it shed is saved before the load is touched, so this holds after a crash
    too. Switching shedding off or on starts the timing of an overload afresh.
-
-Each load's status sensor shows `off_since` (when the load reported off),
-`sheds_1h`, `sheds_24h` and `last_reason`, next to `reason` for what it is
-doing now.
 
 | Per load | Pause or climate | Switch |
 |---|---|---|

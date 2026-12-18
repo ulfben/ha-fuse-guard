@@ -148,3 +148,61 @@ async def test_load_edit_keeps_switched_loads(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_LOADS][0]["target_w"] == 5000
     assert [x["name"] for x in switched_loads(entry.options)] == ["Dishwasher"]
+
+
+# The phase, from Phase Finder (github.com/ulfben/phase-finder).
+
+
+def _finder(hass: HomeAssistant, phase: str, certain: bool = True) -> None:
+    hass.states.async_set(
+        "sensor.dishwasher_power_phase",
+        phase,
+        {
+            "source_entity_id": "sensor.dishwasher_power",
+            "certain": certain,
+            "confidence": 0.95 if certain else 0.6,
+            "votes": {phase: 20},
+        },
+    )
+
+
+def _without_phase() -> dict:
+    return {k: v for k, v in DISHWASHER.items() if k != "load_phases"}
+
+
+async def test_an_empty_phase_comes_from_phase_finder(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    _finder(hass, "L2")
+    result = await _add(hass, entry, "switch", _without_phase())
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert switched_loads(entry.options)[0]["load_phases"] == "l2"
+
+
+async def test_a_load_on_every_phase_is_all(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    _finder(hass, "L1+L2+L3")
+    await _add(hass, entry, "switch", _without_phase())
+    assert switched_loads(entry.options)[0]["load_phases"] == "all"
+
+
+async def test_a_picked_phase_wins_over_phase_finder(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    _finder(hass, "L2")
+    await _add(hass, entry, "switch", DISHWASHER)
+    assert switched_loads(entry.options)[0]["load_phases"] == "l3"
+
+
+async def test_no_phase_and_no_answer_asks_for_it(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    result = await _add(hass, entry, "switch", _without_phase())
+    assert result["errors"] == {"load_phases": "phase_unknown"}
+    _finder(hass, "L3", certain=False)
+    result = await hass.config_entries.options.async_configure(result["flow_id"], _without_phase())
+    assert result["errors"] == {"load_phases": "phase_not_certain"}
+    _finder(hass, "L1+L3")
+    result = await hass.config_entries.options.async_configure(result["flow_id"], _without_phase())
+    assert result["errors"] == {"load_phases": "phase_two_phases"}
+    _finder(hass, "L3")
+    result = await hass.config_entries.options.async_configure(result["flow_id"], _without_phase())
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert switched_loads(entry.options)[0]["load_phases"] == "l3"

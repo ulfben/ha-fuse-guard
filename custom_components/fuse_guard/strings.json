@@ -277,6 +277,7 @@
           "position": "Place in the shedding order"
         },
         "data_description": {
+          "load_phases": "Leave empty to take it from Phase Finder, if it has found this load's phase.",
           "control_entity": "The plug's switch, the climate entity, or the pause button.",
           "run_entity": "Shows whether the program runs, for example the operation state sensor.",
           "power_entity": "What the load draws. Used to judge whether shedding it helps and how much room it needs to come back.",
@@ -321,7 +322,10 @@
       "above_setpoint_max": "The target is above the setpoint's maximum.",
       "already_guarded": "Another Fuse Guard already controls this setpoint.",
       "power_not_watts": "The power sensor must be in W.",
-      "max_off_too_short": "The maximum off time must be longer than the minimum."
+      "max_off_too_short": "The maximum off time must be longer than the minimum.",
+      "phase_unknown": "Pick the phase: Phase Finder has no answer for this power sensor.",
+      "phase_not_certain": "Pick the phase: Phase Finder isn't sure yet which phase this load is on.",
+      "phase_two_phases": "Pick the phase: Phase Finder says this load draws from two phases, and the guard counts a load on one phase or on all three."
     }
   },
   "entity": {

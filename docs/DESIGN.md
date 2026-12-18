@@ -626,7 +626,16 @@ are never touched by it.
   give relief counts as **neither** shed **nor** nothing to shed: the throttle
   is still working, and is meant to stay out of both.
 - Diagnostics add the shed records and the per-load decisions.
-- Not built yet: the card doesn't list shed loads.
+- The card adds a Load shedding section when there are loads to shed: the
+  shedding mode switch, each load in shedding order with its status and
+  reason ("Would be off" in Shadow), and the sheds over 24 h.
+- **The phase, from Phase Finder.** A load's phase can be left empty in the
+  form. The guard then reads Phase Finder's sensor for the load's power sensor
+  (`sensor.<power>_phase`, or any sensor whose `source_entity_id` is that power
+  sensor), and uses its state only when `certain` is true: one phase, or all
+  three as `all`. Two phases, an unsure answer or none: the form asks. It is
+  read once, when the load is saved, not followed live: a phase that changes
+  under a running guard would move reservations and restores mid-shed.
 
 ### Structure
 
