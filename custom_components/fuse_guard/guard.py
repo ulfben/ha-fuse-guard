@@ -132,6 +132,9 @@ class FuseGuard:
         # When the throttle last asked the battery for less. Shedding waits
         # until a reading taken after that could show it.
         self._reduction_ts: float | None = None
+        # Once the meters have shown a reduction, later missing samples must
+        # not unsettle it; only the next reduction can.
+        self._reduction_shown = False
         self.phases: dict[str, PhaseSample] = {}
         self.history: deque[dict[str, Any]] = deque(maxlen=HISTORY_LENGTH)
         self.stats = RollingStats()
@@ -433,17 +436,20 @@ class FuseGuard:
     def _reduction_settled(self, now: float) -> bool:
         """The battery's last reduction can show: the response time has passed
         and every phase has a reading taken after that."""
-        if self._reduction_ts is None:
+        if self._reduction_ts is None or self._reduction_shown:
             return True
         shown = self._reduction_ts + self.options[CONF_SHED_RESPONSE_S]
         if now < shown:
             return False
         for sample in self.phases.values():
-            if sample is None:
-                continue
+            if sample is None or sample.current is None:
+                continue  # no sample from this phase: it doesn't block
             newest = max((ts for _, ts in sample.readings), default=sample.timestamp)
-            if newest is None or newest < shown:
+            if newest is None:
+                continue
+            if newest < shown:
                 return False
+        self._reduction_shown = True
         return True
 
     async def _throttle(self, now: float, inputs: Inputs) -> None:
@@ -452,8 +458,24 @@ class FuseGuard:
         self._record_stats(now, settings, decision)
         previous = self.decision
         # A real reduction, not a cut that re-stamps a setpoint already at 0.
-        if previous is not None and decision.requested_w < previous.requested_w:
+        # So is writing the setpoint back down after someone else raised it
+        # while the guard's own request stood still. What counts is the write
+        # against the setpoint the device actually has now: our last write
+        # while it is still settling, the readback after that.
+        last_write = previous.state.last_write_w if previous is not None else None
+        last_ts = previous.state.last_write_ts if previous is not None else None
+        settling = (
+            last_write is not None
+            and last_ts is not None
+            and (0 <= now - last_ts < self.options[CONF_SETTLING_S])
+        )
+        actual_w = last_write if settling else inputs.readback_w
+        reduction = previous is not None and decision.requested_w < previous.requested_w
+        if not reduction and decision.write_w is not None and actual_w is not None:
+            reduction = decision.write_w < actual_w
+        if reduction:
             self._reduction_ts = now
+            self._reduction_shown = False
         self.decision = decision
         if self.mode == MODE_SHADOW and decision.write_w is not None:
             # Nothing was written, so don't pretend the setpoint is on its way.
