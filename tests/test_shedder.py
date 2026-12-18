@@ -1,0 +1,366 @@
+"""Unit tests for load shedding (docs/DESIGN.md, section 11)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+
+from test_controller import SETTINGS as THROTTLE_SETTINGS
+
+from custom_components.fuse_guard.controller import GuardState, Inputs, decide
+from custom_components.fuse_guard.shedder import (
+    ActionKind,
+    LoadSnapshot,
+    LoadStatus,
+    Running,
+    ShedDecision,
+    ShedInputs,
+    ShedLoadSettings,
+    ShedRecord,
+    ShedSettings,
+    ShedState,
+    decide_shed,
+)
+from custom_components.fuse_guard.sources import PhaseSample
+
+T0 = 1_000_000.0
+MIN = 60.0
+
+WASHER = ShedLoadSettings(
+    key="washer",
+    name="Washer",
+    phases=("l3",),
+    min_draw_w=500,
+    min_off_s=10 * MIN,
+    max_off_s=30 * MIN,
+    protect_s=15 * MIN,
+    limit_count=2,
+    limit_window_s=60 * MIN,
+    limit_day=6,
+)
+DISHWASHER = replace(
+    WASHER,
+    key="dishwasher",
+    name="Dishwasher",
+    min_off_s=15 * MIN,
+    limit_count=1,
+    limit_window_s=120 * MIN,
+    limit_day=2,
+)
+LN35 = replace(WASHER, key="ln35", name="LN35", phases=("l2",))
+
+SETTINGS = ShedSettings(
+    threshold_a=16.0,
+    min_over_a=0.2,
+    voltage=230,
+    shed_delay_s=60,
+    response_s=30,
+    restore_margin_a=0.5,
+    restore_hold_s=30,
+    loads=(WASHER, DISHWASHER, LN35),
+)
+
+
+def sample(value: float, ts: float) -> PhaseSample:
+    return PhaseSample(value, "sensor.meter", ts, 1, None, ((value, ts),))
+
+
+@dataclass
+class Sim:
+    """A house whose shed loads respond to the guard's actions.
+
+    `house` is the load per phase without the shedding candidates; each
+    candidate adds its power to its phase while it runs. Steps are 10 s, the
+    pace of the inverter meter.
+    """
+
+    house: dict[str, float] = field(default_factory=lambda: {"l1": 3, "l2": 3, "l3": 13})
+    power: dict[str, float] = field(
+        default_factory=lambda: {"washer": 1900, "dishwasher": 1900, "ln35": 200}
+    )
+    running: dict[str, Running] = field(
+        default_factory=lambda: {
+            "washer": Running.RUNNING,
+            "dishwasher": Running.RUNNING,
+            "ln35": Running.RUNNING,
+        }
+    )
+    obey: bool = True  # loads follow the guard's commands
+    simulate: bool = False
+    throttle_relief: bool = False
+    settings: ShedSettings = SETTINGS
+    now: float = T0
+    state: ShedState = field(default_factory=ShedState)
+    actions: list = field(default_factory=list)
+    last: ShedDecision | None = None
+
+    def draw(self, key: str) -> float:
+        return self.power[key] if self.running[key] is Running.RUNNING else 0.0
+
+    def currents(self) -> dict[str, float]:
+        amps = dict(self.house)
+        for load in self.settings.loads:
+            amps[load.phases[0]] += self.draw(load.key) / 230
+        return amps
+
+    def step(self, **inputs) -> ShedDecision:
+        phases = {p: sample(v, self.now) for p, v in self.currents().items()}
+        loads = {
+            key: LoadSnapshot(power_w=self.draw(key), running=self.running[key])
+            for key in self.power
+        }
+        d = decide_shed(
+            self.settings,
+            ShedInputs(
+                now=self.now,
+                phases=phases,
+                loads=loads,
+                throttle_relief=self.throttle_relief,
+                simulate=self.simulate,
+                **inputs,
+            ),
+            self.state,
+        )
+        self.state, self.last = d.state, d
+        if d.action is not None:
+            self.actions.append((self.now - T0, d.action.kind, d.action.load))
+            if self.obey and not self.simulate and d.action.load:
+                if d.action.kind is ActionKind.SHED:
+                    self.running[d.action.load] = Running.STOPPED
+                elif d.action.kind in (ActionKind.RESTORE, ActionKind.FORCED_RESTORE):
+                    self.running[d.action.load] = Running.RUNNING
+        self.now += 10
+        return d
+
+    def run(self, seconds: float) -> None:
+        for _ in range(int(seconds // 10)):
+            self.step()
+
+    def kinds(self) -> list[tuple[ActionKind, str | None]]:
+        return [(kind, load) for _, kind, load in self.actions]
+
+
+def test_a_short_spike_is_ignored() -> None:
+    sim = Sim()
+    sim.run(50)  # 13 + 8.3 + 8.3 A on L3 for 50 s
+    sim.running.update(washer=Running.GONE, dishwasher=Running.GONE)
+    sim.run(120)
+    assert sim.actions == []
+
+
+def test_a_sustained_overload_sheds_the_first_load_in_order() -> None:
+    sim = Sim()
+    sim.run(120)
+    assert sim.actions[0] == (60, ActionKind.SHED, "washer")
+    assert sim.last.status["washer"][0] is LoadStatus.SHED
+    # 13 + 8.3 = 21.3 A is still over: the dishwasher follows once the
+    # washer's shed has shown in a reading taken after the response time.
+    assert sim.actions[1] == (90, ActionKind.SHED, "dishwasher")
+
+
+def test_one_shed_enough_sheds_one() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 6})  # 6 + 16.5 = 22.5 A
+    sim.run(300)
+    assert sim.kinds() == [(ActionKind.SHED, "washer")]
+    assert sim.last.reserved_a == {"l3": 1900 / 230}
+
+
+def test_the_throttle_goes_first() -> None:
+    sim = Sim(throttle_relief=True)
+    sim.run(300)
+    assert sim.actions == []
+
+
+def test_an_idle_load_is_skipped() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 15})
+    sim.power["washer"] = 64  # between heating blocks
+    sim.run(70)
+    assert sim.kinds() == [(ActionKind.SHED, "dishwasher")]
+
+
+def test_nothing_to_shed_is_reported_once_per_episode() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 18})
+    sim.power.update(washer=64, dishwasher=70)
+    sim.run(300)
+    assert sim.kinds() == [(ActionKind.NOTHING, None)]
+    reason = sim.last.state.reported
+    assert reason == frozenset({"l3"})
+    assert sim.last.nothing_to_shed
+    sim.house["l3"] = 5
+    sim.run(20)
+    sim.house["l3"] = 18
+    sim.run(70)
+    assert sim.kinds() == [(ActionKind.NOTHING, None)] * 2
+
+
+def test_nothing_to_shed_names_each_load() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 18})
+    sim.power.update(washer=64, dishwasher=70)
+    decisions = [sim.step() for _ in range(7)]
+    action = decisions[-1].action
+    assert action.kind is ActionKind.NOTHING
+    assert "Washer: idle (64 W)" in action.reason
+    assert "Dishwasher: idle (70 W)" in action.reason
+
+
+def test_only_loads_on_the_over_phase() -> None:
+    sim = Sim(house={"l1": 3, "l2": 17, "l3": 2})
+    sim.power["ln35"] = 900
+    sim.run(70)
+    assert sim.kinds() == [(ActionKind.SHED, "ln35")]
+
+
+def test_restore_waits_for_minimum_off_and_room() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 6})
+    sim.run(70)
+    assert sim.kinds() == [(ActionKind.SHED, "washer")]
+    # 6 + 8.3 (dishwasher) = 14.3 A: room is 1.7 A, the washer needs 8.8 A.
+    sim.run(20 * MIN)
+    assert len(sim.actions) == 1
+    sim.running["dishwasher"] = Running.GONE  # dishwasher finished
+    sim.run(20)
+    assert len(sim.actions) == 1  # the room has to hold for 30 s
+    sim.run(30)
+    assert sim.actions[-1][1:] == (ActionKind.RESTORE, "washer")
+
+
+def test_restore_not_before_minimum_off() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 6})
+    sim.run(70)
+    sim.running["dishwasher"] = Running.GONE  # plenty of room straight away
+    sim.run(9 * MIN)
+    assert len(sim.actions) == 1
+    sim.run(2 * MIN)
+    assert sim.actions[-1][1:] == (ActionKind.RESTORE, "washer")
+    assert 10 * MIN <= sim.actions[-1][0] - sim.actions[0][0] <= 11 * MIN
+
+
+def test_forced_restore_at_maximum_off_then_protected() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 13})
+    sim.run(32 * MIN)
+    forced = [a for a in sim.actions if a[1] is ActionKind.FORCED_RESTORE]
+    assert forced[0][2] == "washer"
+    assert sim.last.status["washer"][0] in (LoadStatus.PROTECTED, LoadStatus.SHED)
+    # Protected: not shed again within 15 minutes.
+    sheds = [a for a in sim.actions if a[1] is ActionKind.SHED and a[2] == "washer"]
+    assert len(sheds) == 1
+
+
+def test_cycle_limit_skips_the_load() -> None:
+    state = ShedState(history={"dishwasher": (T0 - 3600,)})
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 15}, state=state)
+    sim.power["washer"] = 64
+    sim.run(70)
+    assert sim.kinds() == [(ActionKind.NOTHING, None)]
+    assert sim.last.status["dishwasher"] == (LoadStatus.LIMIT_REACHED, "cycle limit 1/120 min used")
+
+
+def test_daily_cycle_limit() -> None:
+    state = ShedState(history={"washer": tuple(T0 - h * 3600 for h in range(2, 8))})
+    sim = Sim(state=state)
+    sim.step()
+    assert sim.last.status["washer"] == (LoadStatus.LIMIT_REACHED, "cycle limit 6/day used")
+
+
+def test_old_sheds_leave_the_day() -> None:
+    state = ShedState(history={"washer": (T0 - 25 * 3600,)})
+    sim = Sim(state=state)
+    sim.step()
+    assert sim.last.state.history["washer"] == ()
+
+
+def test_a_shed_that_does_not_take_fails_and_moves_on() -> None:
+    sim = Sim(obey=False)
+    sim.run(150)
+    assert sim.kinds()[:3] == [
+        (ActionKind.SHED, "washer"),
+        (ActionKind.FAILED, "washer"),
+        (ActionKind.SHED, "dishwasher"),
+    ]
+
+
+def test_someone_else_turning_it_on_releases_it() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 6})
+    sim.run(120)
+    sim.running["washer"] = Running.RUNNING
+    sim.step()
+    assert sim.actions[-1][1:] == (ActionKind.RELEASED, "washer")
+    assert "washer" not in sim.state.shed
+
+
+def test_a_finished_program_is_released_not_resumed() -> None:
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 6})
+    sim.run(120)
+    sim.running["washer"] = Running.GONE
+    sim.step()
+    assert sim.actions[-1][1:] == (ActionKind.RELEASED, "washer")
+
+
+def test_unavailable_load_keeps_its_record() -> None:
+    record = ShedRecord(since=T0 - 40 * MIN, expected_w=1900, confirmed=True)
+    sim = Sim(house={"l1": 3, "l2": 3, "l3": 2}, state=ShedState(shed={"washer": record}))
+    sim.running["washer"] = Running.STOPPED
+    loads = {"washer": LoadSnapshot(None, None)}
+    d = decide_shed(
+        SETTINGS,
+        ShedInputs(T0, {"l3": sample(2, T0)}, loads, throttle_relief=False),
+        sim.state,
+    )
+    assert d.action is None
+    assert "washer" in d.state.shed
+
+
+def test_shadow_plays_out_without_touching_anything() -> None:
+    sim = Sim(simulate=True)  # 13 + 8.3 + 8.3 = 29.5 A
+    sim.run(120)
+    # Taking the washer's 8.3 A off leaves 21.3 A, so the dishwasher follows,
+    # without waiting for a meter that will never show the relief.
+    assert sim.kinds() == [(ActionKind.SHED, "washer"), (ActionKind.SHED, "dishwasher")]
+    assert sim.running["washer"] is Running.RUNNING
+    assert sim.last.reserved_a == {}  # the real battery keeps its room in shadow
+    # 13 A with both "off": restore needs 16 - 13 = 3 A >= 8.8 A: never.
+    sim.run(31 * MIN)
+    assert [k for k, _ in sim.kinds()].count(ActionKind.FORCED_RESTORE) >= 1
+
+
+def test_removed_load_is_forgotten() -> None:
+    record = ShedRecord(since=T0, expected_w=1000)
+    sim = Sim(state=ShedState(shed={"gone": record}, history={"gone": (T0,)}))
+    sim.step()
+    assert "gone" not in sim.state.shed
+    assert "gone" not in sim.state.history
+
+
+def test_disabled_load_is_skipped() -> None:
+    loads = {
+        "washer": LoadSnapshot(1900, Running.RUNNING, enabled=False),
+        "dishwasher": LoadSnapshot(1900, Running.RUNNING),
+    }
+    st = ShedState(over_since={"l3": T0 - 120})
+    d = decide_shed(SETTINGS, ShedInputs(T0, {"l3": sample(30, T0)}, loads, False), st)
+    assert d.action.load == "dishwasher"
+    assert d.status["washer"][0] is LoadStatus.DISABLED
+
+
+# The throttle's side: room kept for shed loads.
+
+
+def test_recovery_keeps_room_for_shed_loads() -> None:
+    phases = {key: PhaseSample(5.0, "s", T0, 1, None) for key in ("l1", "l2", "l3")}
+    base = Inputs(
+        now=T0,
+        phases=phases,
+        target_w=6000,
+        readback_w=2000,
+        actual_w=2000,
+        active=True,
+        command_changed_ts=T0 - 600,
+    )
+    st = GuardState(ceiling_w=2000, started_ts=T0 - 7200, last_cut_ts=T0 - 3000, was_active=True)
+    free = decide(THROTTLE_SETTINGS, base, st)
+    kept = decide(THROTTLE_SETTINGS, replace(base, reserved_a={"l3": 8.3}), st)
+    # Headroom 10.4 A: 0.6 x 10.4 x 690 = 4300 W, capped at the target.
+    assert free.ceiling_w == 6000
+    # With 8.3 A kept on L3 only 2.1 A is free: 0.6 x 2.1 x 690 = 869 W, one step at a time.
+    assert kept.ceiling_w == 2800
+    full = decide(THROTTLE_SETTINGS, replace(base, reserved_a={"l3": 11}), st)
+    assert full.ceiling_w == 2000

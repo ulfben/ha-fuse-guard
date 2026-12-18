@@ -16,10 +16,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import FuseGuardConfigEntry
-from .const import CONF_FUSE_A, CONF_MARGIN_A, CONF_PHASE_SENSORS
+from .const import CONF_FUSE_A, CONF_LOAD_ID, CONF_MARGIN_A, CONF_NAME, CONF_PHASE_SENSORS
 from .controller import Status
 from .entity import FuseGuardEntity
 from .guard import FuseGuard
+from .shedder import LoadStatus
 
 
 async def async_setup_entry(
@@ -39,6 +40,9 @@ async def async_setup_entry(
         TimeOverLimitSensor(guard),
         PeakCurrentSensor(guard),
     ]
+    if guard.shedding.configured:
+        entities += [ShedStatusSensor(guard, load) for load in guard.shedding.loads]
+        entities += [ShedsSensor(guard), ShedTimeSensor(guard), UnshedOverSensor(guard)]
     async_add_entities(entities)
 
 
@@ -190,6 +194,68 @@ class TimeOverLimitSensor(FuseGuardEntity, SensorEntity):
     @property
     def native_value(self) -> float:
         return self.guard.last_24h.over_s
+
+
+class ShedStatusSensor(FuseGuardEntity, SensorEntity):
+    """One per switched load: ready, shed, protected, ..."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = [status.value for status in LoadStatus]
+    _attr_icon = "mdi:power-plug-off-outline"
+
+    def __init__(self, guard: FuseGuard, load: dict[str, Any]) -> None:
+        self.key = load[CONF_LOAD_ID]
+        super().__init__(guard, "shed_status")
+        self._attr_unique_id = f"{guard.entry.entry_id}_shed_{self.key}"
+        self._attr_translation_placeholders = {"load": load[CONF_NAME]}
+
+    @property
+    def native_value(self) -> str:
+        return self.guard.shedding.status(self.key)[0].value
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return self.guard.shedding.attributes(self.key)
+
+
+class ShedsSensor(FuseGuardEntity, SensorEntity):
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:power-plug-off"
+
+    def __init__(self, guard: FuseGuard) -> None:
+        super().__init__(guard, "sheds_24h")
+
+    @property
+    def native_value(self) -> int:
+        return self.guard.last_24h.sheds
+
+
+class ShedTimeSensor(FuseGuardEntity, SensorEntity):
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+
+    def __init__(self, guard: FuseGuard) -> None:
+        super().__init__(guard, "shed_time_24h")
+
+    @property
+    def native_value(self) -> float:
+        return self.guard.last_24h.shed_s
+
+
+class UnshedOverSensor(FuseGuardEntity, SensorEntity):
+    """Overload time that shedding couldn't fix: nothing eligible was running."""
+
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+
+    def __init__(self, guard: FuseGuard) -> None:
+        super().__init__(guard, "unshed_over_24h")
+
+    @property
+    def native_value(self) -> float:
+        return self.guard.last_24h.unshed_s
 
 
 class PeakCurrentSensor(_CurrentSensor):

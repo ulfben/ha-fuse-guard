@@ -35,6 +35,50 @@ SIGN_NEGATIVE: Final = "negative"  # negative while consuming (e.g. Sungrow batt
 CONF_LOAD_PHASES: Final = "load_phases"
 LOAD_PHASES_ALL: Final = "all"
 
+# Switched loads (load shedding, docs/DESIGN.md section 11). Kept in the same
+# list as the setpoint load, in shedding order.
+KIND_SWITCHED: Final = "switched"
+CONF_LOAD_ID: Final = "id"  # stable key for entity unique ids and the store
+CONF_METHOD: Final = "method"
+METHOD_SWITCH: Final = "switch"  # switch.turn_off / turn_on (a smart plug)
+METHOD_BUTTONS: Final = "buttons"  # press pause / press resume
+METHOD_CLIMATE: Final = "climate"  # HVAC mode off / back to what it was
+SHED_METHODS: Final = (METHOD_BUTTONS, METHOD_CLIMATE, METHOD_SWITCH)
+CONF_CONTROL_ENTITY: Final = "control_entity"  # the switch, climate or pause button
+CONF_RESUME_ENTITY: Final = "resume_entity"  # buttons only
+CONF_RUN_ENTITY: Final = "run_entity"  # buttons only: shows whether it runs
+CONF_RUN_STATE: Final = "run_state"
+CONF_PAUSED_STATE: Final = "paused_state"
+CONF_POWER_ENTITY: Final = "power_entity"
+CONF_MIN_DRAW_W: Final = "min_draw_w"
+CONF_MIN_OFF_MIN: Final = "min_off_min"
+CONF_MAX_OFF_MIN: Final = "max_off_min"
+CONF_PROTECT_MIN: Final = "protect_min"
+CONF_LIMIT_COUNT: Final = "limit_count"
+CONF_LIMIT_WINDOW_MIN: Final = "limit_window_min"
+CONF_LIMIT_DAY: Final = "limit_day"
+
+DEFAULT_RUN_STATE: Final = "run"
+DEFAULT_PAUSED_STATE: Final = "pause"
+# A pause or soft stop is what the appliance is made for; a power cut is not,
+# so a plug gets fewer and longer cuts.
+DEFAULT_SHED_LOAD: Final = {
+    CONF_MIN_DRAW_W: 500,
+    CONF_MIN_OFF_MIN: 10,
+    CONF_MAX_OFF_MIN: 30,
+    CONF_PROTECT_MIN: 15,
+    CONF_LIMIT_COUNT: 2,
+    CONF_LIMIT_WINDOW_MIN: 60,
+    CONF_LIMIT_DAY: 6,
+}
+DEFAULT_SHED_LOAD_SWITCH: Final = {
+    **DEFAULT_SHED_LOAD,
+    CONF_MIN_OFF_MIN: 15,
+    CONF_LIMIT_COUNT: 1,
+    CONF_LIMIT_WINDOW_MIN: 120,
+    CONF_LIMIT_DAY: 2,
+}
+
 # Advanced (options only). Defaults match the automation this replaces.
 CONF_INTERVAL_S: Final = "interval_s"
 CONF_MIN_OVER_A: Final = "min_over_a"
@@ -48,6 +92,10 @@ CONF_RECOVERY_GAIN: Final = "recovery_gain"
 CONF_STEP_W: Final = "step_w"
 CONF_STARTUP_HOLD_S: Final = "startup_hold_s"
 CONF_ON_MISSING_DATA: Final = "on_missing_data"
+CONF_SHED_DELAY_S: Final = "shed_delay_s"
+CONF_SHED_RESPONSE_S: Final = "shed_response_s"
+CONF_RESTORE_MARGIN_A: Final = "restore_margin_a"
+CONF_RESTORE_HOLD_S: Final = "restore_hold_s"
 MISSING_PAUSE: Final = "pause"
 MISSING_HOLD: Final = "hold"
 
@@ -71,6 +119,13 @@ DEFAULT_ADVANCED: Final = {
     CONF_STEP_W: 100,
     CONF_STARTUP_HOLD_S: 60,
     CONF_ON_MISSING_DATA: MISSING_PAUSE,
+    # Load shedding. 60 s skips the 10-30 s spikes of compressor and heater
+    # starts; every sustained overload in the reference data lasted >= 150 s.
+    CONF_SHED_DELAY_S: 60,
+    # A cloud pause plus a plug's power report plus an inverter meter poll.
+    CONF_SHED_RESPONSE_S: 30,
+    CONF_RESTORE_MARGIN_A: 0.5,
+    CONF_RESTORE_HOLD_S: 30,
 }
 
 # Fired on every write (and, in shadow mode, every would-be write).
@@ -80,3 +135,13 @@ EVENT_ACTION: Final = "fuse_guard_action"
 MODE_OFF: Final = "off"
 MODE_SHADOW: Final = "shadow"
 MODE_ACTIVE: Final = "active"
+
+
+def setpoint_load(options: dict) -> dict:
+    """The throttled load: the first one that isn't switched."""
+    return next(load for load in options[CONF_LOADS] if load.get(CONF_KIND) != KIND_SWITCHED)
+
+
+def switched_loads(options: dict) -> list[dict]:
+    """The loads that can be shed, in shedding order."""
+    return [load for load in options.get(CONF_LOADS, []) if load.get(CONF_KIND) == KIND_SWITCHED]

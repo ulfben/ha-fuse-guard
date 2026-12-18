@@ -1,0 +1,281 @@
+"""Load shedding inside Home Assistant: from states to service calls."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+from freezegun.api import FrozenDateTimeFactory
+from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+    async_mock_service,
+)
+from test_guard import COMMAND, EMS_MODE, OPTIONS, SETPOINT, no_burst_wait, set_phases  # noqa: F401
+
+from custom_components.fuse_guard.const import (
+    CONF_CONTROL_ENTITY,
+    CONF_KIND,
+    CONF_LOAD_ID,
+    CONF_LOAD_PHASES,
+    CONF_LOADS,
+    CONF_METHOD,
+    CONF_NAME,
+    CONF_POWER_ENTITY,
+    CONF_RESUME_ENTITY,
+    CONF_RUN_ENTITY,
+    DEFAULT_SHED_LOAD,
+    DEFAULT_SHED_LOAD_SWITCH,
+    DOMAIN,
+    EVENT_ACTION,
+    KIND_SWITCHED,
+    METHOD_BUTTONS,
+    METHOD_CLIMATE,
+    METHOD_SWITCH,
+)
+from custom_components.fuse_guard.logbook import async_describe_events
+
+WASHER = {
+    CONF_KIND: KIND_SWITCHED,
+    CONF_LOAD_ID: "washer",
+    CONF_NAME: "Washer",
+    CONF_METHOD: METHOD_BUTTONS,
+    CONF_LOAD_PHASES: "l3",
+    CONF_CONTROL_ENTITY: "button.washer_pause",
+    CONF_RESUME_ENTITY: "button.washer_resume",
+    CONF_RUN_ENTITY: "sensor.washer_state",
+    CONF_POWER_ENTITY: "sensor.washer_power",
+    **DEFAULT_SHED_LOAD,
+}
+DISHWASHER = {
+    CONF_KIND: KIND_SWITCHED,
+    CONF_LOAD_ID: "dishwasher",
+    CONF_NAME: "Dishwasher",
+    CONF_METHOD: METHOD_SWITCH,
+    CONF_LOAD_PHASES: "l3",
+    CONF_CONTROL_ENTITY: "switch.dishwasher",
+    CONF_POWER_ENTITY: "sensor.dishwasher_power",
+    **DEFAULT_SHED_LOAD_SWITCH,
+}
+LN35 = {
+    CONF_KIND: KIND_SWITCHED,
+    CONF_LOAD_ID: "ln35",
+    CONF_NAME: "LN35",
+    CONF_METHOD: METHOD_CLIMATE,
+    CONF_LOAD_PHASES: "l2",
+    CONF_CONTROL_ENTITY: "climate.ln35",
+    CONF_POWER_ENTITY: "sensor.ln35_power",
+    **DEFAULT_SHED_LOAD,
+}
+SHED_OPTIONS = {**OPTIONS, CONF_LOADS: [*OPTIONS[CONF_LOADS], WASHER, DISHWASHER, LN35]}
+
+
+def set_loads(
+    hass: HomeAssistant,
+    washer: float = 1900,
+    washer_state: str = "run",
+    dishwasher: float = 1900,
+    dishwasher_switch: str = "on",
+    ln35: float = 200,
+    ln35_mode: str = "heat",
+) -> None:
+    power = {"unit_of_measurement": "W", "device_class": "power"}
+    hass.states.async_set("sensor.washer_power", str(washer), power)
+    hass.states.async_set("sensor.washer_state", washer_state)
+    hass.states.async_set("button.washer_pause", "unknown")
+    hass.states.async_set("button.washer_resume", "unknown")
+    hass.states.async_set("sensor.dishwasher_power", str(dishwasher), power)
+    hass.states.async_set("switch.dishwasher", dishwasher_switch)
+    hass.states.async_set("sensor.ln35_power", str(ln35), power)
+    hass.states.async_set("climate.ln35", ln35_mode, {"hvac_modes": ["off", "heat", "cool"]})
+
+
+@pytest.fixture
+async def setup(hass: HomeAssistant):
+    """A guard whose battery is idle (not grid charging), with three loads to shed."""
+    set_phases(hass, 3, 3, 3, other_l3=3)
+    set_loads(hass)
+    hass.states.async_set(SETPOINT, "6000", {"unit_of_measurement": "W", "max": 10000})
+    hass.states.async_set(EMS_MODE, "0")
+    hass.states.async_set(COMMAND, "204")
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="House", unique_id=SETPOINT, data={}, options=SHED_OPTIONS
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    calls = {
+        name: async_mock_service(hass, *name.split("."))
+        for name in (
+            "button.press",
+            "switch.turn_off",
+            "switch.turn_on",
+            "climate.set_hvac_mode",
+        )
+    }
+    events: list = []
+    hass.bus.async_listen(EVENT_ACTION, events.append)
+    return entry, calls, events
+
+
+async def advance(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, seconds: int, **phases: float
+) -> None:
+    """Let time pass in 10 s steps, the meters reporting at every step."""
+    for _ in range(seconds // 10):
+        freezer.tick(timedelta(seconds=10))
+        set_phases(hass, **phases)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+
+
+async def set_shed_mode(hass: HomeAssistant, mode: str) -> None:
+    await hass.services.async_call(
+        "select",
+        "select_option",
+        {"entity_id": "select.house_shedding_mode", "option": mode},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+
+def shed_events(events: list) -> list[tuple[str, str | None]]:
+    return [(e.data["shed_action"], e.data["load"]) for e in events if e.data.get("shed_action")]
+
+
+async def test_entities(hass: HomeAssistant, setup) -> None:
+    assert hass.states.get("select.house_shedding_mode").state == "shadow"
+    status = hass.states.get("sensor.house_washer_shedding")
+    assert status.state == "ready"
+    assert hass.states.get("sensor.house_ln35_shedding").state == "idle"  # 200 W
+    assert hass.states.get("switch.house_shed_dishwasher").state == "on"
+    assert hass.states.get("sensor.house_sheds_24_h").state == "0"
+
+
+async def test_shadow_logs_but_touches_nothing(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, events = setup
+    await advance(hass, freezer, 120, l3=25)
+    assert shed_events(events)[:2] == [("shed", "Washer"), ("shed", "Dishwasher")]
+    assert all(not c for c in calls.values())
+    described = {}
+    async_describe_events(hass, lambda domain, event, fn: described.update({event: fn}))
+    first = next(e for e in events if e.data.get("shed_action"))
+    assert described[EVENT_ACTION](first)["message"].startswith("would shed Washer: L3 25.0 A")
+    assert hass.states.get("sensor.house_washer_shedding").state == "shed"
+
+
+async def test_short_spike_sheds_nothing(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, events = setup
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 40, l3=25)
+    await advance(hass, freezer, 120, l3=10)
+    assert shed_events(events) == []
+
+
+async def test_washer_is_paused_and_resumed(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, events = setup
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert [c.data for c in calls["button.press"]] == [{"entity_id": "button.washer_pause"}]
+    set_loads(hass, washer=5, washer_state="pause")
+    # 20 - 8.3 = 11.7 A: 4.3 A of room, not enough for the washer's 8.3 + 0.5 A.
+    await advance(hass, freezer, 15 * 60, l3=11.7)
+    assert len(calls["button.press"]) == 1
+    assert hass.states.get("sensor.house_washer_shedding").state == "shed"
+    await advance(hass, freezer, 60, l3=6)
+    assert calls["button.press"][-1].data == {"entity_id": "button.washer_resume"}
+    assert shed_events(events) == [("shed", "Washer"), ("restore", "Washer")]
+    assert hass.states.get("sensor.house_sheds_24_h").state == "1"
+
+
+async def test_plug_cut_when_the_washer_is_idle(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, _ = setup
+    set_loads(hass, washer=60)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert [c.data for c in calls["switch.turn_off"]] == [{"entity_id": "switch.dishwasher"}]
+    assert calls["button.press"] == []
+
+
+async def test_climate_soft_stop_restores_its_mode(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, _ = setup
+    set_loads(hass, ln35=900, ln35_mode="cool")
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l2=18)
+    assert calls["climate.set_hvac_mode"][0].data == {
+        "entity_id": "climate.ln35",
+        "hvac_mode": "off",
+    }
+    set_loads(hass, ln35=12, ln35_mode="off")
+    await advance(hass, freezer, 11 * 60, l2=5)
+    assert calls["climate.set_hvac_mode"][-1].data == {
+        "entity_id": "climate.ln35",
+        "hvac_mode": "cool",
+    }
+
+
+async def test_disabled_load_is_skipped(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, _ = setup
+    # switch.turn_off is mocked here, so go to the guard directly.
+    await entry.runtime_data.async_set_shed_enabled("washer", False)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert calls["button.press"] == []
+    assert [c.data for c in calls["switch.turn_off"]] == [{"entity_id": "switch.dishwasher"}]
+    assert hass.states.get("sensor.house_washer_shedding").state == "disabled"
+
+
+async def test_a_restart_brings_back_what_was_shed(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, events = setup
+    set_loads(hass, washer=60)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    assert len(calls["switch.turn_off"]) == 1
+    hass.states.async_set("switch.dishwasher", "off")
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [c.data for c in calls["switch.turn_on"]] == [{"entity_id": "switch.dishwasher"}]
+    assert hass.states.get("select.house_shedding_mode").state == "active"
+    assert shed_events(events)[-1] == ("restore", "Dishwasher")
+
+
+async def test_switching_shedding_off_restores(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, _ = setup
+    set_loads(hass, washer=60)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    hass.states.async_set("switch.dishwasher", "off")
+    await set_shed_mode(hass, "shadow")
+    assert [c.data for c in calls["switch.turn_on"]] == [{"entity_id": "switch.dishwasher"}]
+
+
+async def test_someone_turning_it_back_on_releases_it(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    _, calls, events = setup
+    set_loads(hass, washer=60)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l3=20)
+    set_loads(hass, washer=60, dishwasher=0, dishwasher_switch="off")
+    await advance(hass, freezer, 40, l3=12)
+    set_loads(hass, washer=60, dishwasher=1900, dishwasher_switch="on")
+    await advance(hass, freezer, 10, l3=20)
+    assert shed_events(events)[-1] == ("released", "Dishwasher")
+    assert calls["switch.turn_on"] == []

@@ -111,6 +111,7 @@
           "fuse": "Main fuse",
           "meters": "Phase current sensors",
           "load": "Controllable load",
+          "shedding": "Load shedding",
           "advanced": "Advanced timing"
         }
       },
@@ -215,14 +216,93 @@
           "recovery_gain": "Recovery gain",
           "step_w": "Step size",
           "startup_hold_s": "Startup hold",
-          "on_missing_data": "On missing data"
+          "on_missing_data": "On missing data",
+          "shed_delay_s": "Shedding delay",
+          "shed_response_s": "Shedding response time",
+          "restore_margin_a": "Restore margin",
+          "restore_hold_s": "Restore hold"
         },
         "data_description": {
           "min_over_a": "How far over the threshold counts as a real overload.",
           "base_drop_w": "Each cut is this plus the overload converted to watts.",
           "response_s": "A further cut needs a phase reading taken at least this long after the previous cut.",
           "recovery_gain": "Share of the measured headroom given back per recovery step, and allowed when the load turns on.",
-          "on_missing_data": "Only applies while the load is active."
+          "on_missing_data": "Only applies while the load is active.",
+          "shed_delay_s": "A phase must stay over the limit this long before a load is shed. Ignores the short spikes of compressors and heaters starting.",
+          "shed_response_s": "Time for a shed or restore to show in the meters before the next one.",
+          "restore_margin_a": "Room needed on top of the load's own current before it comes back.",
+          "restore_hold_s": "The room must last this long."
+        }
+      },
+      "shedding": {
+        "title": "Load shedding",
+        "description": "When a phase stays over the limit and the throttled load has nothing left to give, the guard switches off, pauses or soft-stops these loads, first to last, and brings them back when there is room. Loads now: {loads}.",
+        "menu_options": {
+          "shed_add": "Add a load",
+          "shed_edit": "Change a load",
+          "shed_remove": "Remove loads"
+        }
+      },
+      "shed_add": {
+        "title": "Add a load",
+        "description": "How should the guard take this load off? Prefer the appliance's own pause or off: a power cut is what an appliance is least made for.",
+        "data": {
+          "method": "Method"
+        }
+      },
+      "shed_edit": {
+        "title": "Change a load",
+        "data": {
+          "load": "Load"
+        }
+      },
+      "shed_remove": {
+        "title": "Remove loads",
+        "data": {
+          "load": "Loads to remove"
+        }
+      },
+      "shed_load": {
+        "title": "Load to shed",
+        "description": "Method: {method}. The guard only turns back on what it turned off itself.",
+        "data": {
+          "name": "Name",
+          "load_phases": "Phase",
+          "control_entity": "Control",
+          "resume_entity": "Resume button",
+          "run_entity": "Running state",
+          "run_state": "State while running",
+          "paused_state": "State while paused",
+          "power_entity": "Power",
+          "position": "Place in the shedding order"
+        },
+        "data_description": {
+          "control_entity": "The plug's switch, the climate entity, or the pause button.",
+          "run_entity": "Shows whether the program runs, for example the operation state sensor.",
+          "power_entity": "What the load draws. Used to judge whether shedding it helps and how much room it needs to come back.",
+          "position": "1 is shed first."
+        },
+        "sections": {
+          "limits": {
+            "name": "Limits",
+            "data": {
+              "min_draw_w": "Minimum draw",
+              "min_off_min": "Minimum off time",
+              "max_off_min": "Maximum off time",
+              "protect_min": "Protection after a forced restore",
+              "limit_count": "Sheds per window",
+              "limit_window_min": "Window",
+              "limit_day": "Sheds per 24 hours"
+            },
+            "data_description": {
+              "min_draw_w": "Only shed while the load draws at least this much. Shedding an appliance between its heating blocks gains nothing.",
+              "min_off_min": "It stays off at least this long, then comes back once there is room for it.",
+              "max_off_min": "Then it comes back even without room, so a program is never held off for good.",
+              "protect_min": "After coming back at the maximum off time it is not shed again for this long; the guard moves on to the next load.",
+              "limit_count": "At most this many sheds per window. A power cut is harder on an appliance than a pause: give a plug fewer.",
+              "limit_day": "At most this many sheds in any 24 hours."
+            }
+          }
         }
       }
     },
@@ -235,7 +315,9 @@
       "entity_missing": "This entity does not exist.",
       "not_watts": "The setpoint must be in W.",
       "above_setpoint_max": "The target is above the setpoint's maximum.",
-      "already_guarded": "Another Fuse Guard already controls this setpoint."
+      "already_guarded": "Another Fuse Guard already controls this setpoint.",
+      "power_not_watts": "The power sensor must be in W.",
+      "max_off_too_short": "The maximum off time must be longer than the minimum."
     }
   },
   "entity": {
@@ -284,6 +366,27 @@
       },
       "peak_current_24h": {
         "name": "Peak phase current (24 h)"
+      },
+      "shed_status": {
+        "name": "{load} shedding",
+        "state": {
+          "ready": "Ready",
+          "idle": "Idle",
+          "shed": "Shed",
+          "protected": "Protected",
+          "limit_reached": "Cycle limit reached",
+          "unavailable": "Unavailable",
+          "disabled": "Disabled"
+        }
+      },
+      "sheds_24h": {
+        "name": "Sheds (24 h)"
+      },
+      "shed_time_24h": {
+        "name": "Time shed (24 h)"
+      },
+      "unshed_over_24h": {
+        "name": "Time over with nothing to shed (24 h)"
       }
     },
     "binary_sensor": {
@@ -299,11 +402,24 @@
           "shadow": "Shadow (log only)",
           "active": "Active"
         }
+      },
+      "shedding_mode": {
+        "name": "Shedding mode",
+        "state": {
+          "off": "Off",
+          "shadow": "Shadow (log only)",
+          "active": "Active"
+        }
       }
     },
     "number": {
       "target": {
         "name": "Target power"
+      }
+    },
+    "switch": {
+      "allow_shedding": {
+        "name": "Shed {load}"
       }
     }
   },
@@ -332,6 +448,21 @@
       "options": {
         "pause": "Pause the load (0 W)",
         "hold": "Hold the current setpoint"
+      }
+    },
+    "method": {
+      "options": {
+        "buttons": "Pause and resume buttons",
+        "climate": "Climate off, then back to its mode",
+        "switch": "Switch off (power cut)"
+      }
+    },
+    "shed_load_phases": {
+      "options": {
+        "all": "All phases",
+        "l1": "L1",
+        "l2": "L2",
+        "l3": "L3"
       }
     }
   }

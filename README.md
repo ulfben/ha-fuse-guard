@@ -183,6 +183,10 @@ and what each one does, are listed under [How it decides](#how-it-decides).
 | Highest phase current, Headroom | The worst phase, and how far below the limit it is |
 | Limiting | On while the guard holds the load below its target |
 | Target power | Only when the target is a fixed value |
+| Shedding mode | Off, Shadow or Active for load shedding, separate from the Mode above. Only with switched loads |
+| *Load* shedding | Per switched load: ready, idle, shed, protected, cycle limit reached, unavailable or disabled. Attributes: the reason, when it went off, and its sheds in the last 24 hours |
+| Shed *load* | Per switched load: turn off to keep the guard away from it |
+| Sheds, Time shed, Time over with nothing to shed (24 h) | Load shedding over the last 24 hours. The last one is overload time shedding couldn't fix: nothing eligible was running |
 | Cuts, Limited starts, Time over limit, Peak phase current (24 h) | What happened over the last 24 hours, rolling, so a night of charging isn't split at midnight. Time over limit counts from the limit plus the minimum overload, where the guard starts to cut. Cuts include starts into an overload; the peak has the time it happened as an attribute. Kept across restarts |
 
 Every write shows in the logbook ("set number.… to 5000 W: THROTTLE; …") and
@@ -256,10 +260,68 @@ reports (so all phases of one meter reading arrive first):
 | Step size | 100 W | Setpoint granularity |
 | Startup hold | 60 s | After a start, the guard waits this long before acting on its readings |
 | On missing data | Pause the load | Or hold the current setpoint |
+| Shedding delay | 60 s | How long a phase must stay over before a load is shed |
+| Shedding response time | 30 s | Time for a shed or restore to show in the meters before the next one |
+| Restore margin | 0.5 A | Room needed on top of a load's own current before it comes back |
+| Restore hold | 30 s | How long that room must last |
 
 The defaults suit a battery that follows a new setpoint in about 10 s.
 
 </details>
+
+## Load shedding
+
+Throttling only helps while the throttled load runs. When the house itself
+overloads a phase, for example a dishwasher, a washing machine and a heat pump
+heating at the same time, the guard can take whole loads off that phase.
+Add them under **Configure → Load shedding**, in the order they should go.
+There are three ways to take a load off:
+
+- **Pause and resume buttons**, for appliances with their own pause (a
+  Home Connect washing machine). You also pick the sensor that shows whether
+  the program runs, and its states for running and paused.
+- **Climate off**: an air-to-air heat pump goes to `off` and later back to
+  the mode it had.
+- **Switch off**: a smart plug cuts the power. Only for appliances that resume
+  after a power cut, and with fewer, longer cuts by default, since a power cut
+  is harder on an appliance than a pause.
+
+How it decides:
+
+1. **The throttle goes first.** A load is only shed while the throttled load
+   has nothing left to give: it is inactive, or already at 0 W.
+2. **Only a lasting overload** counts: the phase must stay over the limit for
+   60 s. That ignores the short spikes of compressors and heaters starting.
+3. **One load at a time**, the first one in your order that is on the
+   overloaded phase, running, drawing at least its minimum (500 W by
+   default), and within its cycle limit. The next one follows only if a
+   reading taken 30 s later is still over.
+4. **It comes back** after its minimum off time, once its phase has room
+   for what it drew plus 0.5 A for 30 s. After its maximum off time it comes
+   back anyway, and is then left alone for a while. While a load is off, the
+   throttled load leaves room for it, so the battery can't take that room
+   and keep it off.
+5. **It only turns back on what it turned off itself.** If you turn the load
+   back on, or its program ends, the guard lets it go. A restart, switching
+   shedding off, or changing the settings brings back everything it shed.
+
+| Per load | Pause or climate | Switch |
+|---|---|---|
+| Minimum draw | 500 W | 500 W |
+| Minimum off time | 10 min | 15 min |
+| Maximum off time | 30 min | 30 min |
+| Left alone after a forced restore or a failed shed | 15 min | 15 min |
+| Cycle limit | 2 per hour, 6 per 24 h | 1 per 2 hours, 2 per 24 h |
+
+Start with **Shedding mode: Shadow**. The logbook then says "would shed …"
+and "would restore …" without touching anything, while the throttle stays
+active. Every shed, restore and "nothing to shed" fires `fuse_guard_action`
+with `shed_action` set, so you can send yourself a notification from an
+automation.
+
+If Home Assistant is down while a load is off, the load stays off until it
+starts again. Some smart plugs can turn themselves back on after a set time
+(a Shelly's "auto on"), which covers that case.
 
 ## Troubleshooting
 

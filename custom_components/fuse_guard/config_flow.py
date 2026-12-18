@@ -59,12 +59,15 @@ from .const import (
     DEFAULT_VOLTAGE,
     DOMAIN,
     KIND_SETPOINT,
+    KIND_SWITCHED,
     LOAD_PHASES_ALL,
     MISSING_HOLD,
     MISSING_PAUSE,
     PHASE_KEYS,
     SIGN_NEGATIVE,
     SIGN_POSITIVE,
+    setpoint_load,
+    switched_loads,
 )
 from .meters import Meter
 from .setup_checks import (
@@ -74,6 +77,7 @@ from .setup_checks import (
     phase_check,
     phase_check_text,
 )
+from .shed_flow import ShedLoadSteps, shed_advanced_fields
 
 CONF_METERS = "meters"  # flow-only field: the meters picked in the first sensor step
 # Flow-only: the collapsible section that holds the optional device feedback.
@@ -237,6 +241,7 @@ def _advanced_schema() -> vol.Schema:
             vol.Required(CONF_ON_MISSING_DATA): _select(
                 [MISSING_PAUSE, MISSING_HOLD], CONF_ON_MISSING_DATA
             ),
+            **shed_advanced_fields(),
         }
     )
 
@@ -310,7 +315,7 @@ def _form_values(options: dict[str, Any]) -> dict[str, Any]:
     values[CONF_PHASES] = str(options.get(CONF_PHASES, DEFAULT_PHASES))
     values.update(options.get(CONF_PHASE_SENSORS, {}))
     if options.get(CONF_LOADS):
-        values.update(options[CONF_LOADS][0])
+        values.update(setpoint_load(options))
     return values
 
 
@@ -497,7 +502,7 @@ class FuseGuardConfigFlow(_SetupSteps, ConfigFlow, domain=DOMAIN):
         return FuseGuardOptionsFlow()
 
 
-class FuseGuardOptionsFlow(_SetupSteps, OptionsFlow):
+class FuseGuardOptionsFlow(ShedLoadSteps, _SetupSteps, OptionsFlow):
     """Change any part of the setup; each menu entry saves on its own."""
 
     _after_sources_step = "save"
@@ -515,23 +520,32 @@ class FuseGuardOptionsFlow(_SetupSteps, OptionsFlow):
 
     async def async_step_save(self, user_input: dict[str, Any] | None = None):
         if self._pending_load is not None:
-            self._pending[CONF_LOADS] = [self._pending_load]
+            self._pending[CONF_LOADS] = [self._pending_load, *switched_loads(self._data)]
             setpoint = self._pending_load[CONF_SETPOINT_ENTITY]
             if self.config_entry.unique_id != setpoint:
                 self.hass.config_entries.async_update_entry(self.config_entry, unique_id=setpoint)
         else:
             # A phase count change can leave the load on a phase that no longer exists.
-            load = self._data[CONF_LOADS][0]
+            load = setpoint_load(self._data)
             if load.get(CONF_LOAD_PHASES, LOAD_PHASES_ALL) not in (
                 LOAD_PHASES_ALL,
                 *PHASE_KEYS[: self._data[CONF_PHASES]],
             ):
                 return await self.async_step_load()
+            # Switched loads on a phase that no longer exists are dropped.
+            phases = (LOAD_PHASES_ALL, *PHASE_KEYS[: self._data[CONF_PHASES]])
+            kept = [
+                load
+                for load in self._data[CONF_LOADS]
+                if load.get(CONF_KIND) != KIND_SWITCHED or load.get(CONF_LOAD_PHASES) in phases
+            ]
+            if len(kept) != len(self._data[CONF_LOADS]):
+                self._pending[CONF_LOADS] = kept
         return self.async_create_entry(data=self._data)
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return self.async_show_menu(
-            step_id="init", menu_options=["fuse", "meters", "load", "advanced"]
+            step_id="init", menu_options=["fuse", "meters", "load", "shedding", "advanced"]
         )
 
     async def async_step_fuse(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:

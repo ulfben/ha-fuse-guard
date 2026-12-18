@@ -23,13 +23,19 @@ def async_describe_events(
     @callback
     def describe(event: Event) -> dict[str, Any]:
         data = event.data
-        prefix = "would set" if data.get("mode") == MODE_SHADOW else "set"
-        entry = {
-            LOGBOOK_ENTRY_NAME: data.get("name", "Fuse Guard"),
-            LOGBOOK_ENTRY_MESSAGE: (
+        shadow = data.get("mode") == MODE_SHADOW
+        if data.get("shed_action"):
+            # Shedding: the reason already says what happened ("shed Washer: ...").
+            message = ("would " if shadow else "") + str(data.get("message"))
+        else:
+            prefix = "would set" if shadow else "set"
+            message = (
                 f"{prefix} {data.get('setpoint_entity')} to {int(data.get('write_w', 0))} W: "
                 f"{data.get('message')}"
-            ),
+            )
+        entry = {
+            LOGBOOK_ENTRY_NAME: data.get("name", "Fuse Guard"),
+            LOGBOOK_ENTRY_MESSAGE: message,
         }
         if entity_id := data.get("entity_id"):
             entry[LOGBOOK_ENTRY_ENTITY_ID] = entity_id

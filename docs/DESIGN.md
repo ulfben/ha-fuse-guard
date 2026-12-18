@@ -19,7 +19,7 @@ next to a scheduler like evcc that owns the load's mode.
 ### Non-goals (v1)
 
 - On/off loads behind smart plugs, and several loads with priorities. Both are planned
-  for v2 (section 10). The config already stores loads as a list, so v2 needs no
+  for v2 (section 11). The config already stores loads as a list, so v2 needs no
   migration.
 - Export limiting.
 - Being the sole Modbus writer for a device.
@@ -313,27 +313,298 @@ hacs.json  README.md  .github/workflows/{validate,tests}.yml
 ## 10. Later versions
 
 - v1.1: setpoints in A, with a minimum setpoint (EV chargers below 6 A → 0).
-- v2: several loads, each with a priority. There are two kinds:
-  - **Adjustable** (today's `number` setpoint).
-  - **Switched**: a `switch` for a smart plug in front of an appliance that
-    resumes by itself after a power cut (dehumidifier, dishwasher, washing
-    machine).
+- v2: load shedding for house loads the battery throttle can't fix. Designed in
+  section 11.
 
-  On overload the guard sheds the lowest-priority loads first. That way a
-  switched dishwasher can go before the battery charge is touched, or after it,
-  as the user chooses.
+## 11. v2: load shedding (built 2026-12-18)
 
-  A switched load is configured with:
-  - its phase(s) and expected power. The power is used to predict the relief; the
-    plug's own power sensor is optional and gives the real value;
-  - a **minimum off time** (e.g. 10 min). It stays off at least this long, then
-    goes back on only if the headroom covers its expected power;
-  - a **cycle limit**, e.g. at most 2 cuts per hour and 6 per day. Once used
-    up, the guard skips this load and moves on to the next one;
-  - **only cut while drawing power**, e.g. above 50 W. Cutting a dishwasher
-    that has finished does nothing useful, and an idle appliance gains nothing
-    from a power cycle.
+### Why
 
-  Switched loads are only turned back **on** by the guard if the guard turned
-  them off. It must never switch on something the user turned off.
-  Per-phase loads only count against their own phase.
+The throttle only helps while the battery force-charges. On 2026-12-14 between
+21:41 and 22:41 L3 sat at about 23 A for 483, 191, 282 and 554 s with the
+battery empty and idle. The dishwasher (1.9 kW), the washing machine (1.9 kW)
+and the heat pump (~0.7 kW of its 2.2 kW on L3) were heating at the same time.
+The Sungrow meter (`meter_phase_a`, which is L3) and the HAN meter agree.
+
+Recorder, 2026-12-07 04:14 to 2026-12-18 (about 11 days), L3 at or over
+16.2 A while importing:
+
+| | Episodes | Of which ≥ 60 s | Time over |
+|---|---|---|---|
+| Battery force-charging | 34 | 0 | 7 min (the throttle cut every one within seconds) |
+| No charging | 25 | 8 | 83 min |
+
+The 17 short no-charge episodes last 10–30 s: compressor starts, a kettle,
+appliance heaters switching on. The 8 sustained ones:
+
+| Start | Over | Peak | On L3 at the time | Sheddable? |
+|---|---|---|---|---|
+| 12-08 11:41 | 23 min | 17.6 A | ~3 kW not on any plug (lunchtime, probably cooking) | no |
+| 12-08 12:06 | 11 min | 17.4 A | same | no |
+| 12-09 05:35 | 9 min | 17.6 A | heat pump at 9.4 kW, 3.3 kW on L3 (immersion heater) | no |
+| 12-13 20:30 | 11 min | 19.9 A | dishwasher 1.95 kW + heat pump 3.7 kW | dishwasher |
+| 12-14 21:41 | 8 min | 23.6 A | dishwasher + washer + heat pump | both |
+| 12-14 22:03 | 3 min | 22.9 A | dishwasher + washer | both |
+| 12-14 22:24 | 5 min | 23.2 A | dishwasher + washer + heat pump | both |
+| 12-14 22:32 | 9 min | 23.2 A | dishwasher + washer + heat pump | both |
+
+Shedding either appliance (about 8.3 A) would have brought every 12-14 episode
+under 16 A, and the dishwasher alone the 12-13 one. The three others have
+nothing on a plug; shedding can only log them (see Logging).
+
+**Moving the washing machine to L1 first.** At the reference installation the
+dishwasher, washer and FTX are all on L3, while L1 and L2 carry 1–5 A in the
+evenings. This is a wiring change for an electrician, not a guard feature. It is
+simulated from the recorder by subtracting the washer's power ÷ 230 V from L3 and
+adding it to the other phase. The peaks are the highest level held for 60 s, so
+spikes are ignored:
+
+| Washer run | L3 now | L3 without washer | L1 with washer | L2 with washer |
+|---|---|---|---|---|
+| 12-14 21:26 (with dishwasher) | 22.8 A | 14.9 A | 11.9 A | 14.9 A |
+| 12-11 21:48 | 10.6 A | 5.8 A | 9.2 A | 13.8 A |
+| 12-10 17:42 | 15.2 A | 14.9 A | 6.3 A | 10.0 A |
+
+L1 is the better target: it has the most room and L2 carries the LN35. With the
+washer on L1, all of 12-14 stays under 16 A except one 5 s spike. Shedding is
+still needed for the dishwasher with the heat pump (12-13, 19.9 A) and for
+whatever else shares L3. If the washer moves, it stays configured as a
+shedding candidate on its new phase, and only matters there if L1 runs over.
+
+How urgent this is: a 16 A gG fuse (IEC 60269) must carry 1.25 × In = 20 A for
+an hour without blowing and must blow within an hour at 1.6 × In = 25.6 A.
+23 A for 17 minutes is between the two. That is not an instant trip, but it
+is not safe either. So shedding can wait a minute to ignore short spikes, but
+should not let an overload run on for tens of minutes.
+
+### Loads at the reference installation
+
+| Load | Phase | Shed by | Power sensor (update gap) | Draw |
+|---|---|---|---|---|
+| Washing machine (Bosch, Home Connect) | L3 (L1 if moved) | pause/resume: `button.washing_machine_pause_program` / `resume_program`, run indicator `sensor.washing_machine_operation_state` = `run` | `sensor.power_to_laundry_machine_active_power` (5 s) | 1.9–2.0 kW heating for 7–38 min; 3 runs in 11 days |
+| Air-to-air heat pump (Mitsubishi LN35, ESPHome CN105) | L2 | soft stop: `climate.livingroom_mitsubishi_ln35` → `off`, restore the previous HVAC mode | `sensor.llvp_power_measure_power` (the Shelly; the unit's own power reading is not trusted) | median 190 W, 95th percentile 600 W, max 1.8 kW |
+| Dishwasher | L3 | plug cut: `switch.dishwasher` (Shelly Plug S gen1, 10 A relay). **Last resort** | `sensor.dishwasher_power` (8 s) | 1.9–2.0 kW heating for 4–17 min, about three per 100-minute run; 11 runs in 11 days |
+| Dehumidifier | L2 | plug (Lumi) | `sensor.lumi_lumi_plug_maeu01_active_power_4` | ~280 W. Not worth configuring |
+
+Never shed:
+- **The Easee charger.** evcc owns it and already limits it on its Main circuit.
+- **The CTC heat pump** (the Shelly Pro 3EM). It has no switch, and its compressor
+  takes 3–4 A on its busiest phase.
+
+The phase comes from the phase finder (`sensor.*_phase`; the washer and
+dishwasher are L3 with high confidence).
+
+**Resume.** The user confirms that the dishwasher resumes after a power
+failure. However, frequent power cycling is likely bad for it, so it is the
+last resort, with a tight cycle limit (below). The washing machine and the LN35
+can both be paused or soft-stopped through their own controls, so they go
+first. Neither needs a power cut. The washing machine reports
+`remote_control: on` and `operation_state: run` for its whole run (checked
+2026-12-14). The washer plug is not used as a fallback, for the same reason as
+the dishwasher.
+
+The LN35's relief is small (0.8 A at its median draw). It only matters
+for an L2 overload, and only when it is working hard, so its minimum draw is
+set at 500 W. Its compressor has its own restart delay. Its night-fan
+experiment automation only sets the fan mode, so it doesn't fight an `off`.
+The guard does not restore the LN35 if someone changes its mode while it is
+shed (ownership, below).
+
+### Shed methods
+
+A switched load has one method:
+
+- **Switch:** `switch.turn_off` / `switch.turn_on` on a plug.
+- **Pause/resume:** press one `button` to shed and another to restore, with an
+  optional *run indicator* (entity + state, e.g.
+  `sensor.washing_machine_operation_state` = `run`). The load is only eligible
+  while the indicator matches and both buttons are available.
+
+- **Climate soft stop:** set a `climate` entity's HVAC mode to `off`, and on
+  restore set the mode it had before. The guard stores that mode with the shed
+  record.
+
+Home Connect is a cloud service, so pauses can lag or fail. If the load still
+runs or draws its minimum after the shedding response time (default 30 s),
+the attempt is logged as failed and counts against its cycle limit. The load
+is then protected (not tried again) for its protection time, and the guard
+moves on to the next load. There is no fallback switch.
+
+### Trigger
+
+- A phase is **over** when it reads at or above threshold + minimum overload,
+  the same test the throttle uses.
+- Shedding needs a **sustained** overload: every reading of the phase during
+  the last **shed delay** (default 60 s) was over. In the data above, this skips
+  all 17 short spikes (≤ 30 s) and catches all 8 sustained ones (≥ 150 s).
+- Only loads on the over phase, or 3-phase loads, are candidates. If two phases
+  are over, the worse one picks first.
+
+### Order with the battery throttle
+
+The battery comes first. Moving a charge is cheap and fast, and an appliance's
+program should be interrupted only when it has to be. So a switched load is shed
+only when the phase is still over after the shed delay **and** the throttle has
+no relief left:
+
+- the adjustable load is inactive or its written value is 0; **or**
+- the guard cut it, a reading taken at least the response time after the
+  cut is still over, and its ceiling is already 0.
+
+When charging, the battery's relief (up to 8.7 A per phase at 6 kW) is used up
+in two or three cuts. It never takes 60 s, so in practice "battery first" adds no delay.
+
+While a switched load is shed, the throttle's recovery **reserves room** for
+it. Recovery uses headroom − (expected power ÷ V of the shed loads on that
+phase) instead of the full headroom. Otherwise the battery would take back the
+room the dishwasher needs, and the dishwasher would stay off until its maximum
+off time.
+
+Putting a switched load *before* the battery (shed the dishwasher rather than
+slow the charge) is possible but left out of v2: the shed delay and the cycle
+limit make it a worse trade.
+
+### Choosing what to shed
+
+The guard sheds one load at a time, the first eligible one in the configured
+order. A load is eligible when:
+
+- shedding is enabled for it (a per-load switch entity);
+- it is drawing at least the **minimum draw** (default 500 W). The dishwasher
+  between heating blocks draws 60–80 W, and cutting it then gains nothing;
+- it is on (switch) or running (pause indicator);
+- its cycle limit has room and it isn't protected after a forced restore.
+
+Predicted relief = its measured power ÷ V (single-phase). After a shed, the next
+load is only considered once a phase reading taken at least the response
+time after the shed is still over. This is the same rule as the second cut.
+
+If nothing is eligible, the guard logs **overload, nothing to shed** once per
+episode, with the reason for each load (e.g. "dishwasher idle (64 W)",
+"washer: cycle limit 2/h used").
+
+### Off time and restore
+
+| Setting | Default | Why |
+|---|---|---|
+| Minimum off | 10 min (plug cut: 15 min) | Per load; see Cycle limit. Shorter just moves the overload a few minutes |
+| Restore when | headroom on its phase ≥ expected power ÷ V + 0.5 A, held for 30 s | Expected power = what it drew just before the shed |
+| Maximum off | 30 min | Then restore anyway; see below |
+| Protected after forced restore | 15 min | Not shed again; the guard moves to the next load |
+
+At maximum off the load goes back on even without room. A cooled-down wash or
+a stalled program is a real cost, and the fuse carried 23 A for 17 minutes. The
+forced restore is logged as a warning and can send a notification. The
+protection window and the cycle limit then stop the guard from cycling the
+same load.
+
+If several loads are off, the one off longest is restored first, one at a
+time, with the same post-response-time reading rule.
+
+**Ownership.** The guard restores only loads it shed, and records each shed
+(load, time, expected power, the HVAC mode to go back to) in its `Store`. It
+gives a load up without acting ("released" in the logbook) when:
+- the load runs again after the shed had taken: someone turned the plug on,
+  pressed resume or picked another HVAC mode;
+- the program ends or is cancelled (the run indicator is neither the run nor
+  the paused state).
+
+A load whose entities are unavailable keeps its record and is restored once it
+is back.
+
+**Restarts and mode changes.** On start, every load still recorded as shed is
+restored immediately, before the startup hold: HA was down for an unknown time.
+Switching shedding to `off`/`shadow` or unloading the entry restores owned loads
+first. A reload (every options change) does too. A restore that fails keeps the
+record, so it is tried again. If HA dies while a load is off, it stays off. A Shelly gen1 plug can set
+"auto on after N s" in its own web UI, set to the maximum off time, as a
+hardware fallback (it also applies to manual offs). The Home Connect pause
+and the LN35 soft stop have no such timer. A washer left paused, or an LN35 left
+off, waits for HA to come back and restore it at startup. Appliance Guard on the
+dishwasher already reports a missing run.
+
+### Cycle limit
+
+Per load, in rolling windows. Every shed counts, including failed ones. When a
+load's limit is used up it is skipped and logged.
+
+| Load | Limit | Minimum off |
+|---|---|---|
+| Pause / soft stop (washer, LN35) | 2 per 60 min, 6 per 24 h | 10 min |
+| Plug cut (dishwasher) | 1 per 2 h, 2 per 24 h | 15 min |
+
+The dishwasher gets one power cut per run at most (a run is about 100 min). The
+15 minutes covers nearly all of its heating blocks (4–17 min), so one cut usually
+moves a whole block. On 12-14 its blocks started at 21:41, 21:58 and 22:24.
+Pausing the washer would have covered all three; the dishwasher would only
+have been cut if the washer had been idle or used up.
+
+### Modes
+
+Shedding gets its own **Shedding mode** select (`off` / `shadow` / `active`,
+default `shadow`), separate from the throttle's mode. That way the battery stays
+Active while shedding is validated. In shadow the guard runs the full logic,
+including simulated off-times, and logs "would shed / would restore" without
+touching anything.
+
+### Logging and entities
+
+- Every shed, restore, forced restore, skip and "nothing to shed" fires
+  `fuse_guard_action` and writes a logbook entry. The entry gives the phase, its
+  reading, the load's power, the predicted relief and the reason, e.g. "Shed
+  dishwasher: L3 23.4 A for 60 s, battery idle, −8.3 A expected".
+- Per load: a **status** sensor (`ready`, `idle`, `shed`, `protected`,
+  `limit_reached`, `unavailable`, `disabled`) with attributes `off_since`,
+  `expected_w`, `sheds_1h`, `sheds_24h`, `last_reason`. Also an **allow
+  shedding** switch.
+- Rolling 24 h stats next to the existing ones: **sheds**, **shed minutes**,
+  and **time over with nothing to shed**. The last one measures what shedding
+  can't fix (12-08, 12-09).
+- Diagnostics add the shed records and the per-load decisions.
+- The card lists shed loads with time left.
+
+### Structure
+
+- `shedder.py`: pure, no HA imports, deterministic. It defines
+  `ShedSettings`, `ShedLoadSettings`, `LoadSnapshot` (power, running /
+  stopped / gone, enabled), `ShedInputs` (phases, loads, whether the throttle
+  can still give relief, shadow) and `ShedState` (shed records, shed times,
+  protection, per-phase over-since). The main function is
+  `decide_shed(settings, inputs, state) -> ShedDecision`, which returns at most
+  one action per evaluation: shed, restore, forced restore, failed, released
+  or nothing to shed.
+- Over-since uses each phase's **newest** reading, not the highest fresh one:
+  a 10 s spike seen by a meter that reports every 40 s would otherwise stay
+  "over" for 40 s and defeat the shedding delay.
+- `controller.decide()` gains one input, `reserved_a` per phase. A start and a
+  recovery step take the headroom less that. Nothing else in it changes.
+- `shed_runtime.py` (the HA side) reads the loads, runs `decide_shed` after
+  the throttle on the same phase snapshot, calls the services, and persists
+  its state with the guard's `Store`. Relief is "the throttle is active, its
+  load is active and it requests more than 0 W".
+- `shed_flow.py`: the options-flow steps. Config: switched loads go in the
+  same `loads` list with `kind: switched`, after the setpoint load, in
+  shedding order. `kind` was already stored, so there is no migration. Fields:
+  name, phase (L1/L2/L3/all), method, control entity, resume button, run
+  entity with its run and paused states, power sensor (required), place in the
+  order, and the limits. The shedding delay, response time, restore margin and
+  restore hold are under Advanced.
+- Tests: `test_shedder.py` (every rule), `test_shedding_runtime.py` (service
+  calls, restart, release), `test_shed_flow.py`, and `test_shed_replay.py`.
+  The replay runs 2026-12-14 21:20–01:00 with each appliance's program
+  advancing only while it runs. L3 time at or over 16.2 A drops from 28 min to
+  5 min 20 s: the 60 s delay of each of four overloads, plus spikes. The
+  dishwasher finishes 5 minutes later and the washer 35 minutes later. The
+  dishwasher's power is cut once.
+
+### Open questions
+
+1. Order (decided 2026-12-18): pause and soft stop first, power cuts last.
+   On L3 that means the washer, then the dishwasher; on L2, the LN35. If the
+   washer moves to L1, the dishwasher is the only L3 candidate.
+2. At maximum off: restore anyway (built that way; awaiting confirmation).
+3. Notifications: none built in. Every action fires `fuse_guard_action` with
+   `shed_action` (`shed`, `restore`, `forced_restore`, `failed`,
+   `released`, `nothing`), `load`, `phase`, `current_a`, `power_w` and
+   `message`, so a notification is an automation on that event.
+4. Not built yet: the dashboard card doesn't list shed loads yet.
