@@ -488,6 +488,7 @@ class Shedding:
         self.shadow_state = replace(self.shadow_state, shed={})
         changed = False
         now = self._now()
+        owned = {load.key: load for load in self._settings_for(self.state).loads}
         for key, record in sorted(self.state.shed.items(), key=lambda item: item[1].since):
             if record.stage not in OFF_STAGES:
                 continue
@@ -497,18 +498,40 @@ class Shedding:
             if running is None:
                 continue  # can't tell: the next start decides
             name = record.name or key
-            if running is Running.GONE or (
-                running is Running.RUNNING and record.stage is Stage.OFF
-            ):
+            if running is Running.GONE:
                 self.state = replace(
                     self.state, shed={k: r for k, r in self.state.shed.items() if k != key}
                 )
                 changed = True
-                why = (
-                    "program ended" if running is Running.GONE else "turned back on by someone else"
-                )
                 self._on_action(
-                    ShedAction(ActionKind.RELEASED, key, f"release {name}: {why}"), MODE_ACTIVE
+                    ShedAction(ActionKind.RELEASED, key, f"release {name}: program ended"),
+                    MODE_ACTIVE,
+                )
+                continue
+            if running is Running.RUNNING:
+                if record.stage is Stage.SHEDDING:
+                    continue  # a shed that hasn't taken; the next start decides
+                load = owned.get(key)
+                after = (
+                    0.0
+                    if load is None
+                    else (load.forced_protect_s if record.forced else load.min_on_s)
+                )
+                self.state = replace(
+                    replace(
+                        self.state,
+                        shed={k: r for k, r in self.state.shed.items() if k != key},
+                    ),
+                    protected_until={**self.state.protected_until, key: now + after},
+                )
+                changed = True
+                self._on_action(
+                    ShedAction(
+                        ActionKind.RELEASED,
+                        key,
+                        f"release {name}: turned back on by someone else",
+                    ),
+                    MODE_ACTIVE,
                 )
                 continue
             restored = await self._restore(key, record)

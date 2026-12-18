@@ -763,6 +763,32 @@ async def test_an_unwatchable_removed_record_is_released_once(
     assert sum("no saved entities" in record.message for record in caplog.records) == 1
 
 
+async def test_stopping_keeps_the_minimum_on_time_of_a_load_resumed_by_hand(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    entry, calls, _ = setup
+    set_loads(hass, washer=60, dishwasher=60, ln35=900)
+    await set_shed_mode(hass, "active")
+    await advance(hass, freezer, 70, l2=24)
+    assert [c.data for c in calls["climate.set_hvac_mode"]] == [
+        {"entity_id": "climate.ln35", "hvac_mode": "off"}
+    ]
+    hass.states.async_set("climate.ln35", "off", {"hvac_modes": ["off", "heat", "cool"]})
+    await advance(hass, freezer, 10, l2=20)
+    hass.states.async_set("climate.ln35", "cool", {"hvac_modes": ["off", "heat", "cool"]})
+    now = dt_util.utcnow().timestamp()
+    shedding = entry.runtime_data.shedding
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    until = shedding.state.protected_until["ln35"]
+    assert until >= now + 10 * 60 - 1
+    assert "ln35" not in shedding.state.shed
+    # The protection survives the reload that follows every options change.
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.shedding.state.protected_until["ln35"] == pytest.approx(until, abs=1)
+
+
 async def test_a_climate_record_with_no_saved_mode_is_left_for_a_person(
     hass: HomeAssistant, freezer: FrozenDateTimeFactory, caplog: pytest.LogCaptureFixture
 ) -> None:
